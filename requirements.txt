@@ -1,6 +1,7 @@
 # Core dependencies for convert_fp8_svd_learn_w_blockwise_comfy_rev2.py
 torch>=2.1.0
 safetensors>=0.4.2
+unifiedefficientloader>=0.5.2
 tqdm
 
 # Optional: For INT8 Triton kernels (quant_ops.py runtime inference)
