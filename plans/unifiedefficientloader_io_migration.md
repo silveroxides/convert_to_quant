@@ -217,6 +217,71 @@ Atomic-writer checkpoint acceptance:
 | Independent final review | Pass | `plans/uel_writer_reports/atomic_final_gate.md` |
 | Atomic-writer checkpoint committed | Pass | `ec2214e feat: add atomic UEL writer` |
 
+## Bounded-async checkpoint scope
+
+This checkpoint may add ordered bounded-stream helpers and focused tests only.
+No existing loader caller, converter, save path, or workflow may change.
+
+Required behavior:
+
+- request `batch_size=1` and `prefetch_batches=1` explicitly;
+- preserve the caller's requested key order and reject mismatches;
+- release every successfully yielded source key exactly once;
+- close async generators on success, consumer failure, and producer failure;
+- attempt later releases/stream closures even when one release fails;
+- never call `async_stream` on preload-mode loaders.
+
+### 2026-08-30 — bounded-async analysis started
+
+- Loader and atomic-writer checkpoints are committed and isolated.
+- Three small subagent tracks write reference, failure, and test evidence under
+  `plans/uel_async_reports/`.
+- No existing production caller is changing in this checkpoint.
+
+### 2026-08-30 — bounded-async helper implemented
+
+- Reference evidence recorded in `plans/uel_async_reports/async_reference.md`.
+- UEL 0.5.2 failure evidence recorded in
+  `plans/uel_async_reports/async_failure_contract.md`.
+- Test design recorded in `plans/uel_async_reports/async_tests.md`.
+- The reference's model-wide persistent stream was not copied verbatim because
+  UEL 0.5.2 cannot cancel or join its producer on early close and internally
+  floors prefetch to four workers.
+- Streams are scoped to one logical work unit and fully drained/closed before
+  tensors are exposed to the consumer. This bounds retained tensors to the unit,
+  avoids async use in preload mode, and makes consumer-failure cleanup
+  deterministic without changing any existing caller.
+- Added order, explicit settings, mismatch, consumer failure, producer failure,
+  release failure, closure, and preload fallback tests.
+- Loader, atomic-writer, and bounded-async suite passed: `23 passed in 2.37s`.
+
+### 2026-08-30 — bounded-async implementation review
+
+- Review recorded in `plans/uel_async_reports/async_impl_review.md`; initial
+  verdict was `FAIL`.
+- Added ownership transfer before preload operations can fail.
+- Stream-close failures now release all consumed keys and no longer silently
+  replace a primary producer/protocol error.
+- Added live tensor identity/order assertions, close-failure coverage,
+  partial-preload-failure coverage, and cleanup-error cause coverage.
+- Corrected loader/writer/async suite passed: `26 passed in 2.39s`.
+- Independent bounded-async review: `PASS`, with no blocking local issue.
+- Accepted upstream boundary: UEL 0.5.2 cannot recover an internal producer
+  thread that dies without enqueueing its sentinel. Unit-scoped full draining
+  prevents ordinary early-consumer leaks but does not claim to repair that
+  backend-internal hang.
+
+Bounded-async checkpoint acceptance:
+
+| Gate | State | Evidence |
+| --- | --- | --- |
+| Reference lifecycle understood | Pass | `plans/uel_async_reports/async_reference.md` |
+| UEL failure limitations recorded | Pass | `plans/uel_async_reports/async_failure_contract.md` |
+| Focused lifecycle matrix | Pass | `26 passed in 2.39s` |
+| Independent implementation review | Pass | `plans/uel_async_reports/async_impl_review.md` |
+| No existing caller changed | Pass | `plans/uel_async_reports/async_diff_scope.md` |
+| Bounded-async checkpoint committed | Pending | All gates pass; staging next |
+
 ## Subagent reports
 
 - `plans/uel_loader_reports/loader_api_delta.md`
@@ -231,3 +296,8 @@ Atomic-writer checkpoint acceptance:
 - `plans/uel_writer_reports/atomic_impl_review.md`
 - `plans/uel_writer_reports/atomic_diff_scope.md`
 - `plans/uel_writer_reports/atomic_final_gate.md`
+- `plans/uel_async_reports/async_reference.md`
+- `plans/uel_async_reports/async_failure_contract.md`
+- `plans/uel_async_reports/async_tests.md`
+- `plans/uel_async_reports/async_impl_review.md`
+- `plans/uel_async_reports/async_diff_scope.md`

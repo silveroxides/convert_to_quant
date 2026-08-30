@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 import os
+import sys
 import tempfile
 
 from unifiedefficientloader import IncrementalSafetensorsWriter
@@ -9,6 +10,10 @@ from unifiedefficientloader import IncrementalSafetensorsWriter
 
 class UELAtomicCleanupError(RuntimeError):
     """Raised when an atomic writer's temporary resources cannot be cleaned."""
+
+
+class UELStreamCleanupError(RuntimeError):
+    """Raised when source release fails during streamed work cleanup."""
 
 
 def _close_writer_resources(writer: IncrementalSafetensorsWriter) -> list[BaseException]:
@@ -94,3 +99,139 @@ def atomic_uel_writer(
             if primary_error is not None:
                 raise cleanup_error from primary_error
             raise cleanup_error from cleanup_errors[0]
+
+
+def _load_unit_source(handler, keys, *, pin_memory):
+    """Load and fully close one source stream before exposing its tensors."""
+    keys = tuple(keys)
+    if not keys:
+        return [], []
+    if not handler.low_memory:
+        yielded = []
+        consumed = []
+        try:
+            for key in keys:
+                tensor = handler.get_tensor(key)
+                consumed.append(key)
+                yielded.append((key, tensor))
+            return yielded, consumed
+        except BaseException as error:
+            release_errors = _release_source_keys(handler, consumed)
+            if release_errors:
+                raise UELStreamCleanupError(
+                    "Source release failed while handling a preload error"
+                ) from error
+            raise
+
+    stream = handler.async_stream(
+        keys=list(keys),
+        batch_size=1,
+        prefetch_batches=1,
+        pin_memory=pin_memory,
+    )
+    yielded = []
+    consumed = []
+    position = 0
+    protocol_error = None
+    primary_error = None
+    close_error = None
+    try:
+        for batch in stream:
+            for yielded_key, tensor in batch:
+                consumed.append(yielded_key)
+                if position >= len(keys):
+                    protocol_error = RuntimeError(
+                        f"Async stream yielded unplanned key '{yielded_key}'"
+                    )
+                    continue
+                expected_key = keys[position]
+                position += 1
+                if yielded_key != expected_key:
+                    protocol_error = RuntimeError(
+                        f"Async stream order mismatch: expected '{expected_key}', "
+                        f"received '{yielded_key}'"
+                    )
+                    continue
+                yielded.append((yielded_key, tensor))
+        if protocol_error is None and position != len(keys):
+            protocol_error = RuntimeError(
+                f"Async stream ended after {position} of {len(keys)} planned keys"
+            )
+        if protocol_error is not None:
+            raise protocol_error
+    except BaseException as error:
+        primary_error = error
+    finally:
+        close = getattr(stream, "close", None)
+        if close is not None:
+            try:
+                close()
+            except BaseException as error:
+                close_error = error
+
+    if primary_error is not None or close_error is not None:
+        release_errors = _release_source_keys(handler, consumed)
+        if primary_error is not None and (close_error is not None or release_errors):
+            raise UELStreamCleanupError(
+                "Stream cleanup failed while handling another stream error"
+            ) from primary_error
+        if primary_error is not None:
+            raise primary_error
+        if release_errors:
+            raise UELStreamCleanupError("Source release failed after stream close") from close_error
+        raise close_error
+    return yielded, consumed
+
+
+def _release_source_keys(handler, keys):
+    errors = []
+    for key in keys:
+        try:
+            handler.mark_processed(key)
+        except BaseException as error:
+            errors.append(error)
+    return errors
+
+
+def _iter_work_units(handlers, work_units, *, pin_memory):
+    """Yield fully loaded logical units and release every consumed source key."""
+    work_units = tuple(work_units)
+    for logical_key, entries in work_units:
+        loaded = {}
+        consumed = []
+        try:
+            for source, keys in entries.items():
+                source_items, source_consumed = _load_unit_source(
+                    handlers[source], keys, pin_memory=pin_memory
+                )
+                consumed.extend((source, key) for key in source_consumed)
+                loaded.update(
+                    ((source, key), tensor) for key, tensor in source_items
+                )
+            yield logical_key, loaded
+        finally:
+            active_error = sys.exc_info()[1]
+            loaded.clear()
+            release_errors = []
+            for source, key in consumed:
+                release_errors.extend(
+                    _release_source_keys(handlers[source], [key])
+                )
+            if release_errors:
+                if active_error is not None:
+                    raise UELStreamCleanupError(
+                        "Source release failed while handling another stream error"
+                    ) from active_error
+                raise release_errors[0]
+
+
+@contextmanager
+def stream_work_units(handlers, work_units, *, pin_memory=False):
+    """Own a bounded logical-unit iterator and close it on every exit path."""
+    iterator = _iter_work_units(
+        handlers, work_units, pin_memory=pin_memory
+    )
+    try:
+        yield iterator
+    finally:
+        iterator.close()
