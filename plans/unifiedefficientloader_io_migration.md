@@ -215,7 +215,7 @@ Atomic-writer checkpoint acceptance:
 | Focused failure matrix | Pass | `17 passed in 2.36s` |
 | No existing save caller changed | Pass | `plans/uel_writer_reports/atomic_diff_scope.md` |
 | Independent final review | Pass | `plans/uel_writer_reports/atomic_final_gate.md` |
-| Atomic-writer checkpoint committed | Pending | Staging audit next |
+| Atomic-writer checkpoint committed | Pass | `ec2214e feat: add atomic UEL writer` |
 
 ## Subagent reports
 
