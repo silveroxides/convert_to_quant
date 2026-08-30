@@ -136,6 +136,87 @@ The compatibility module must preserve:
 | Dependency declaration minimal | Pass | `plans/uel_loader_reports/uel_dependency_check.md` |
 | Loader-only checkpoint committed | Pass | `2f794ec refactor: delegate loader to UEL` |
 
+## Atomic-writer checkpoint scope
+
+This checkpoint begins only after the loader checkpoint passes. It may add one
+shared atomic UEL writer helper and its focused tests. It must not change any
+converter, CLI, metadata producer, quantization path, or existing save caller.
+
+Required behavior:
+
+- create a unique temporary file beside the destination;
+- write through `IncrementalSafetensorsWriter`;
+- expose the destination only with `os.replace` after successful finalization;
+- preserve an existing destination on all failures;
+- close writer resources before temporary-file deletion on Windows;
+- preserve supplied metadata and tensor values exactly;
+- leave no adjacent temporary file after success or failure.
+
+### 2026-08-30 — atomic-writer analysis started
+
+- Loader checkpoint is complete and recoverable.
+- Three small subagent tracks now write directly under
+  `plans/uel_writer_reports/`: reference extraction, failure cleanup contract,
+  and focused test design.
+- No existing saving workflow is being changed in this checkpoint.
+
+### 2026-08-30 — atomic-writer helper implemented
+
+- Reference evidence recorded in
+  `plans/uel_writer_reports/atomic_reference.md`.
+- Failure-contract evidence recorded in
+  `plans/uel_writer_reports/atomic_failure_contract.md`.
+- Added only `utils/uel_io.py` with an adjacent-temp `atomic_uel_writer`.
+- The helper follows the reference success boundary and adds defensive executor
+  and file closure for UEL 0.5.2 finalization failures on Windows.
+- Added focused success, body-failure, header-finalization-failure, and
+  replacement-failure tests. No existing saving caller changed.
+- Test-design evidence recorded in `plans/uel_writer_reports/atomic_tests.md`.
+- Added explicit proof that the old destination remains visible during writes,
+  caller metadata is not mutated, the original finalization exception survives,
+  and the writer file is closed before Windows cleanup.
+- Loader plus atomic-writer focused suite passed: `11 passed in 2.36s`.
+
+### 2026-08-30 — atomic implementation review
+
+- Review recorded in `plans/uel_writer_reports/atomic_impl_review.md`.
+- Replaced probabilistic UUID naming with exclusive adjacent `mkstemp`
+  reservation.
+- Cleanup now attempts executor shutdown, file close, and unlink independently;
+  cleanup failure reports the recoverable temporary path and chains the original
+  operation failure.
+- Removed the test-only public header-size extension and brittle key-order
+  assertion.
+- Added worker-failure, partial-entry-failure, and cleanup-failure coverage.
+- Hardened loader plus atomic-writer suite passed: `13 passed in 4.22s`.
+
+### 2026-08-30 — atomic final-gate corrections
+
+- Final-gate report recorded in
+  `plans/uel_writer_reports/atomic_final_gate.md`; initial verdict was `FAIL`.
+- Extended cleanup ownership to begin immediately after exclusive temporary-file
+  reservation, including descriptor-close and writer-construction failures.
+- Recovery-path messages now claim a recoverable file only when it still exists.
+- Added explicit worker resource-state, exclusive reservation, descriptor-close,
+  and executor-shutdown failure tests.
+- Corrected loader plus atomic-writer suite passed: `16 passed in 2.37s`.
+- Second final gate reduced the remaining gap to file-close fault injection only.
+- Added a fail-once file proxy test proving close retry, original exception
+  context, destination preservation, handle closure, and unlink completion.
+- Full loader plus atomic-writer checkpoint suite passed: `17 passed in 2.36s`.
+- Final independent atomic gate: `PASS`; no unresolved helper/test findings.
+
+Atomic-writer checkpoint acceptance:
+
+| Gate | State | Evidence |
+| --- | --- | --- |
+| Reference lifecycle preserved | Pass | `plans/uel_writer_reports/atomic_reference.md` |
+| Windows failure cleanup hardened | Pass | `plans/uel_writer_reports/atomic_failure_contract.md` |
+| Focused failure matrix | Pass | `17 passed in 2.36s` |
+| No existing save caller changed | Pass | `plans/uel_writer_reports/atomic_diff_scope.md` |
+| Independent final review | Pass | `plans/uel_writer_reports/atomic_final_gate.md` |
+| Atomic-writer checkpoint committed | Pending | Staging audit next |
+
 ## Subagent reports
 
 - `plans/uel_loader_reports/loader_api_delta.md`
@@ -144,3 +225,9 @@ The compatibility module must preserve:
 - `plans/uel_loader_reports/loader_consumer_smoke.md`
 - `plans/uel_loader_reports/loader_diff_scope.md`
 - `plans/uel_loader_reports/loader_wrapper_review.md`
+- `plans/uel_writer_reports/atomic_reference.md`
+- `plans/uel_writer_reports/atomic_failure_contract.md`
+- `plans/uel_writer_reports/atomic_tests.md`
+- `plans/uel_writer_reports/atomic_impl_review.md`
+- `plans/uel_writer_reports/atomic_diff_scope.md`
+- `plans/uel_writer_reports/atomic_final_gate.md`
