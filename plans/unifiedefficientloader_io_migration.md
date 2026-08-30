@@ -134,7 +134,7 @@ The compatibility module must preserve:
 | Focused loader contract tests | Pass | `6 passed in 2.93s` |
 | Existing loader consumers remain compatible | Pass | `plans/uel_loader_reports/loader_consumer_smoke.md` |
 | Dependency declaration minimal | Pass | `plans/uel_loader_reports/uel_dependency_check.md` |
-| Loader-only checkpoint committed | Pending | All validation gates now pass; staging audit next |
+| Loader-only checkpoint committed | Pass | `2f794ec refactor: delegate loader to UEL` |
 
 ## Subagent reports
 
