@@ -280,7 +280,7 @@ Bounded-async checkpoint acceptance:
 | Focused lifecycle matrix | Pass | `26 passed in 2.39s` |
 | Independent implementation review | Pass | `plans/uel_async_reports/async_impl_review.md` |
 | No existing caller changed | Pass | `plans/uel_async_reports/async_diff_scope.md` |
-| Bounded-async checkpoint committed | Pending | All gates pass; staging next |
+| Bounded-async checkpoint committed | Pass | `8697025 feat: add bounded UEL streaming` |
 
 ## Subagent reports
 
