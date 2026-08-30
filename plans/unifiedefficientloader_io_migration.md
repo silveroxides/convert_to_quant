@@ -282,6 +282,64 @@ Bounded-async checkpoint acceptance:
 | No existing caller changed | Pass | `plans/uel_async_reports/async_diff_scope.md` |
 | Bounded-async checkpoint committed | Pass | `8697025 feat: add bounded UEL streaming` |
 
+## First caller checkpoint: input-scale loading
+
+Only `convert_to_quant.cli.main.load_input_scales` may change. The checkpoint
+must replace its whole-file safetensors load with targeted UEL reads while
+preserving its return mapping and errors. No conversion, saving, parser, or
+other CLI behavior may change.
+
+### 2026-08-30 — first caller analysis started
+
+- Loader, atomic-writer, and bounded-async primitives are committed.
+- Three small subagent tracks write baseline, design, and test evidence under
+  `plans/uel_input_scale_reports/`.
+- This checkpoint deliberately migrates one read-only caller before touching a
+  saving or conversion workflow.
+
+### 2026-08-30 — input-scale caller implemented
+
+- Baseline recorded in
+  `plans/uel_input_scale_reports/baseline_contract.md`.
+- Targeted UEL design recorded in
+  `plans/uel_input_scale_reports/uel_design.md`.
+- Focused test design recorded in `plans/uel_input_scale_reports/tests.md`.
+- Changed only the safetensors branch of `load_input_scales`: it now opens UEL
+  in low-memory mode and materializes only matching `.input_scale` tensors.
+- JSON handling, suffix dispatch, scalar `.item()` behavior, return values,
+  errors, parser behavior, and caller plumbing remain unchanged.
+- First focused run produced `26 passed, 2 errors`; test setup imported the CLI
+  package's exported `main` function instead of the `cli.main` module. Corrected
+  test import with `importlib.import_module`; production code was unaffected.
+- Corrected primitive plus input-scale suite passed: `28 passed in 2.65s`.
+
+### 2026-08-30 — input-scale review corrections
+
+- Implementation review initially failed on import ordering and the recording
+  test's close counter not using `try/finally`; corrected both without changing
+  production behavior.
+- Initial scope report incorrectly treated preserved session and test artifacts
+  as checkpoint changes. They remain untracked, unstaged, and excluded; scope
+  is evaluated against repository-intended delta and exact staging.
+- Focused suite after review corrections passed: `28 passed in 2.51s`.
+- Ruff still reports the file's pre-existing whole-import-block formatting and
+  deferred-import errors; its dry-run diff would reformat unrelated imports, so
+  no broad autoformat was applied. The new UEL import is in the correct
+  third-party block.
+- Independent implementation and diff-scope re-reviews both pass.
+
+Input-scale caller checkpoint acceptance:
+
+| Gate | State | Evidence |
+| --- | --- | --- |
+| Baseline contract preserved | Pass | `plans/uel_input_scale_reports/baseline_contract.md` |
+| Only matching tensors materialized | Pass | Focused spy-loader test |
+| Success/error cleanup | Pass | Focused real-UEL lifecycle tests |
+| Primitive plus caller tests | Pass | `28 passed in 2.51s` |
+| Independent implementation review | Pass | `plans/uel_input_scale_reports/impl_review.md` |
+| Exact checkpoint scope | Pass | `plans/uel_input_scale_reports/diff_scope.md` |
+| Input-scale checkpoint committed | Pending | Staging next |
+
 ## Subagent reports
 
 - `plans/uel_loader_reports/loader_api_delta.md`
@@ -301,3 +359,8 @@ Bounded-async checkpoint acceptance:
 - `plans/uel_async_reports/async_tests.md`
 - `plans/uel_async_reports/async_impl_review.md`
 - `plans/uel_async_reports/async_diff_scope.md`
+- `plans/uel_input_scale_reports/baseline_contract.md`
+- `plans/uel_input_scale_reports/uel_design.md`
+- `plans/uel_input_scale_reports/tests.md`
+- `plans/uel_input_scale_reports/impl_review.md`
+- `plans/uel_input_scale_reports/diff_scope.md`

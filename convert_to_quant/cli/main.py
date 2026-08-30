@@ -10,11 +10,11 @@ import os
 import sys
 
 import torch
-from safetensors import safe_open
 from safetensors.torch import (
     load_file,
     save_file,
 )
+from unifiedefficientloader import UnifiedSafetensorsLoader
 
 from ..config.layer_config import (
     generate_config_template,
@@ -67,11 +67,11 @@ def load_input_scales(path: str) -> dict:
             return json.load(f)
     elif path.endswith(".safetensors"):
         scales = {}
-        with safe_open(path, framework="pt") as f:
-            for key in f.keys():
+        with UnifiedSafetensorsLoader(path, low_memory=True) as loader:
+            for key in loader.keys():
                 if key.endswith(".input_scale"):
                     base = key.rsplit(".input_scale", 1)[0]
-                    scales[base] = f.get_tensor(key).item()
+                    scales[base] = loader.get_tensor(key).item()
         return scales
     else:
         raise ValueError(f"Unsupported input scales format: {path}. Use .json or .safetensors")
