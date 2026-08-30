@@ -338,7 +338,7 @@ Input-scale caller checkpoint acceptance:
 | Primitive plus caller tests | Pass | `28 passed in 2.51s` |
 | Independent implementation review | Pass | `plans/uel_input_scale_reports/impl_review.md` |
 | Exact checkpoint scope | Pass | `plans/uel_input_scale_reports/diff_scope.md` |
-| Input-scale checkpoint committed | Pending | Staging next |
+| Input-scale checkpoint committed | Pass | `818c18a refactor: target UEL input-scale reads` |
 
 ## Subagent reports
 
