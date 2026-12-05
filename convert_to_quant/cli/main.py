@@ -548,7 +548,7 @@ def run_conversion(args):
     if args.block_size is None:
         needs_block = (args.int8 and getattr(args, "scaling_mode", "tensor") != "tensor") or getattr(
             args, "scaling_mode", "tensor"
-        ) in ("block", "block2d", "block3d") or args.custom_type == "int8" or args.fallback == "int8"
+        ) in ("block", "block2d", "block3d")
         if needs_block:
             args.block_size = 128
 

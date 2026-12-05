@@ -40,7 +40,7 @@ def convert_to_w6a8(
     convrot: bool = True,
     group_size: int = W6A8_DEFAULT_GROUP_SIZE,
     convrot_group_size: int = W6A8_DEFAULT_CONVROT_GROUP_SIZE,
-    dynamic_convrot: bool = True,
+    dynamic_convrot: bool = False,
     scale_dtype: torch.dtype = W6A8_SCALE_REL_DTYPE,
     scale_search: bool = True,
     calib_scale: float = 1.0,
@@ -148,6 +148,7 @@ def convert_to_w6a8(
         has_bias=True,
         **kwargs,
     )
+    int8_convrot64_converter = None
 
     weight_keys = sorted([k for k in all_keys if k.endswith(".weight") and loader.get_ndim(k) == 2])
     total_weights = len(weight_keys)
@@ -214,10 +215,14 @@ def convert_to_w6a8(
             requested_group_size=convrot_group_size,
             dynamic=dynamic_convrot,
         )
-        if in_features % 32 != 0 or in_features % group_size != 0 or resolved_convrot_gs is None:
+        w6a8_compatible = (
+            in_features % 32 == 0 and in_features % group_size == 0 and resolved_convrot_gs is not None
+        )
+        use_int8_convrot64_fallback = (not w6a8_compatible) and (in_features % 64 == 0)
+        if not w6a8_compatible and not use_int8_convrot64_fallback:
             info(
                 f"({i + 1}/{total_weights}) Skipping (incompatible shape K={in_features} for "
-                f"group_size={group_size}, convrot_group_size={convrot_group_size}): {key}"
+                f"group_size={group_size}, convrot_group_size={convrot_group_size}, and not divisible by 64 for INT8 ConvRot-64): {key}"
             )
             new_tensors[key] = original_tensor.to(device="cpu")
             loader.mark_processed(key)
@@ -233,53 +238,111 @@ def convert_to_w6a8(
         else:
             calib_data = calib_entry
 
-        info(f"({i + 1}/{total_weights}) Processing (W6A8 w6a8_int8): {key}")
-        q_tensor, s_rel, s_channel, dequant_w, extra_tensors = converter.convert(
-            original_tensor,
-            key=key,
-            depth=-1,
-            calibration_data=calib_data,
-            has_bias=has_bias,
-        )
-
-        if calib_data_loaded and calib_data is not None:
-            del calib_data
-
-        new_tensors[key] = q_tensor.to(device="cpu")
-        new_tensors[f"{base_name}.weight_s_rel"] = s_rel.to(device="cpu")
-        new_tensors[f"{base_name}.weight_s_channel"] = s_channel.to(device="cpu", dtype=SCALE_DTYPE)
-        quantized_weight_keys.add(key)
-        processed_count += 1
         quantized_orig_dtype = str(resolved_output_dtype)
-        used_convrot_gs = converter.last_group_size or resolved_convrot_gs
-        used_quant_gs = converter.last_quant_group_size or group_size
-
-        if comfy_quant:
-            comfy_meta = create_comfy_quant_tensor(
-                "w6a8_int8",
-                block_size=used_quant_gs,
-                convrot_groupsize=used_convrot_gs,
-                full_precision_matrix_mult=full_precision_matrix_mult if full_precision_matrix_mult else None,
-                orig_dtype=quantized_orig_dtype,
+        if use_int8_convrot64_fallback:
+            if int8_convrot64_converter is None:
+                from ..converters.learned_rounding import LearnedRoundingConverter
+                int8_convrot64_converter = LearnedRoundingConverter(
+                    target_format="int8",
+                    scaling_mode="row",
+                    convrot=True,
+                    convrot_group_size=64,
+                    dynamic_convrot=False,
+                    no_learned_rounding=simple,
+                    device=target_device,
+                    calib_scale=calib_scale,
+                    **kwargs,
+                )
+            info(
+                f"({i + 1}/{total_weights}) Falling back to INT8 rowwise + ConvRot-64 "
+                f"(K={in_features} not divisible by 256 for W6A8): {key}"
             )
-            new_tensors[f"{base_name}.comfy_quant"] = comfy_meta
+            q_tensor, dequant_s, dequant_w, extra_tensors = int8_convrot64_converter.convert(
+                original_tensor,
+                key=key,
+                depth=-1,
+                calibration_data=calib_data,
+                has_bias=has_bias,
+            )
+            if calib_data_loaded and calib_data is not None:
+                del calib_data
 
-        if save_quant_metadata and quant_metadata_layers is not None:
-            meta_entry = {
-                "format": "w6a8_int8",
-                "orig_dtype": quantized_orig_dtype,
-                "group_size": used_quant_gs,
-                "convrot_groupsize": used_convrot_gs,
-            }
-            if full_precision_matrix_mult:
-                meta_entry["full_precision_matrix_mult"] = True
-            quant_metadata_layers[base_name] = meta_entry
+            new_tensors[key] = q_tensor.to(device="cpu")
+            new_tensors[f"{base_name}.weight_scale"] = dequant_s.to(device="cpu", dtype=SCALE_DTYPE).detach().clone()
+            quantized_weight_keys.add(key)
+            processed_count += 1
 
-        # Final shape outputs
-        info(f"    - Final Weight shape        : {list(q_tensor.shape)}")
-        info(f"    - Final W6A8 s_rel shape    : {list(s_rel.shape)} ({s_rel.dtype})")
-        info(f"    - Final W6A8 s_channel shape: {list(s_channel.shape)}")
-        info("-" * 60)
+            if comfy_quant:
+                new_tensors[f"{base_name}.comfy_quant"] = create_comfy_quant_tensor(
+                    "int8_tensorwise",
+                    convrot=True,
+                    convrot_groupsize=64,
+                    per_row=True,
+                    full_precision_matrix_mult=full_precision_matrix_mult if full_precision_matrix_mult else None,
+                    orig_dtype=quantized_orig_dtype,
+                )
+            if save_quant_metadata and quant_metadata_layers is not None:
+                meta_entry = {
+                    "format": "int8_tensorwise",
+                    "orig_dtype": quantized_orig_dtype,
+                    "convrot": True,
+                    "convrot_groupsize": 64,
+                }
+                if full_precision_matrix_mult:
+                    meta_entry["full_precision_matrix_mult"] = True
+                quant_metadata_layers[base_name] = meta_entry
+
+            info(f"    - Final Weight shape        : {list(q_tensor.shape)}")
+            info(f"    - Final Dequant Scale shape : {list(dequant_s.shape)}")
+            info("-" * 60)
+            s_rel = s_channel = None
+        else:
+            info(f"({i + 1}/{total_weights}) Processing (W6A8 w6a8_int8): {key}")
+            q_tensor, s_rel, s_channel, dequant_w, extra_tensors = converter.convert(
+                original_tensor,
+                key=key,
+                depth=-1,
+                calibration_data=calib_data,
+                has_bias=has_bias,
+            )
+
+            if calib_data_loaded and calib_data is not None:
+                del calib_data
+
+            new_tensors[key] = q_tensor.to(device="cpu")
+            new_tensors[f"{base_name}.weight_s_rel"] = s_rel.to(device="cpu")
+            new_tensors[f"{base_name}.weight_s_channel"] = s_channel.to(device="cpu", dtype=SCALE_DTYPE)
+            quantized_weight_keys.add(key)
+            processed_count += 1
+            used_convrot_gs = converter.last_group_size or resolved_convrot_gs
+            used_quant_gs = converter.last_quant_group_size or group_size
+
+            if comfy_quant:
+                comfy_meta = create_comfy_quant_tensor(
+                    "w6a8_int8",
+                    block_size=used_quant_gs,
+                    convrot_groupsize=used_convrot_gs,
+                    full_precision_matrix_mult=full_precision_matrix_mult if full_precision_matrix_mult else None,
+                    orig_dtype=quantized_orig_dtype,
+                )
+                new_tensors[f"{base_name}.comfy_quant"] = comfy_meta
+
+            if save_quant_metadata and quant_metadata_layers is not None:
+                meta_entry = {
+                    "format": "w6a8_int8",
+                    "orig_dtype": quantized_orig_dtype,
+                    "group_size": used_quant_gs,
+                    "convrot_groupsize": used_convrot_gs,
+                }
+                if full_precision_matrix_mult:
+                    meta_entry["full_precision_matrix_mult"] = True
+                quant_metadata_layers[base_name] = meta_entry
+
+            # Final shape outputs
+            info(f"    - Final Weight shape        : {list(q_tensor.shape)}")
+            info(f"    - Final W6A8 s_rel shape    : {list(s_rel.shape)} ({s_rel.dtype})")
+            info(f"    - Final W6A8 s_channel shape: {list(s_channel.shape)}")
+            info("-" * 60)
 
         # Apply residual bias correction if generated
         if has_bias and "bias_correction" in extra_tensors:

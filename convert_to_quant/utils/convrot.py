@@ -255,9 +255,10 @@ def validate_w6a8_shape(k: int, group_size: int, convrot_groupsize: int) -> None
             "W6A8 storage requires K divisible by 32 and group_size a multiple of 16 "
             f"dividing K, got K={k}, group_size={group_size}"
         )
-    if not is_power_of_four(convrot_groupsize) or k % convrot_groupsize != 0:
+    if convrot_groupsize != 256 or k % 256 != 0:
         raise ValueError(
-            f"W6A8 ConvRot requires power-of-4 convrot_groupsize dividing K={k}, "
+            f"W6A8 ConvRot requires convrot_groupsize=256 dividing K={k} "
+            f"(comfy-kitchen fused ConvRot kernel only supports group_size 256), "
             f"got convrot_groupsize={convrot_groupsize}"
         )
 
@@ -267,20 +268,14 @@ def resolve_w6a8_convrot_group_size(
     requested_group_size: int = 256,
     dynamic: bool = False,
 ) -> int | None:
-    """Resolve a valid power-of-4 ConvRot group size dividing in_features for W6A8."""
-    if dynamic:
-        min_grp = min(requested_group_size, 64) if is_power_of_four(requested_group_size) else 64
-        resolved = find_max_compatible_group_size(in_features, min_group_size=min_grp)
-        if resolved is not None:
-            return resolved
-        return find_max_compatible_group_size(in_features, min_group_size=4)
+    """Resolve ConvRot group size for W6A8.
 
-    if is_power_of_four(requested_group_size) and in_features % requested_group_size == 0:
-        return requested_group_size
-
-    for candidate in (256, 64, 16, 4):
-        if candidate <= requested_group_size and in_features % candidate == 0:
-            return candidate
+    comfy-kitchen's CUDA W4A8/W6A8 fused ConvRot kernel strictly requires
+    convrot_groupsize == 256 and K % 256 == 0.
+    """
+    _ = dynamic
+    if requested_group_size == 256 and in_features > 0 and in_features % 256 == 0:
+        return 256
     return None
 
 

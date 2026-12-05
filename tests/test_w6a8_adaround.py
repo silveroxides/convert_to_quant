@@ -7,13 +7,13 @@ from convert_to_quant.utils.convrot import unpack_int6_w6a8
 
 def test_w6a8_adaround_reduces_reconstruction_error_vs_rtn():
     torch.manual_seed(42)
-    out_features, in_features = 16, 64
+    out_features, in_features = 16, 256
     W = torch.randn(out_features, in_features, dtype=torch.float32) * 0.5
     calib = torch.randn(64, in_features, dtype=torch.float32)
 
     rtn_conv = W6A8Converter(
         convrot=True,
-        convrot_group_size=64,
+        convrot_group_size=256,
         group_size=16,
         dynamic_convrot=False,
         no_learned_rounding=True,
@@ -25,7 +25,7 @@ def test_w6a8_adaround_reduces_reconstruction_error_vs_rtn():
 
     ada_conv = W6A8Converter(
         convrot=True,
-        convrot_group_size=64,
+        convrot_group_size=256,
         group_size=16,
         dynamic_convrot=False,
         no_learned_rounding=False,
@@ -52,13 +52,13 @@ def test_w6a8_adaround_reduces_reconstruction_error_vs_rtn():
 @pytest.mark.parametrize("opt_name", ["adamw", "radam", "original", "prodigy"])
 def test_w6a8_adaround_optimizers_run_cleanly(opt_name):
     torch.manual_seed(123)
-    out_features, in_features = 8, 64
+    out_features, in_features = 8, 256
     W = torch.randn(out_features, in_features, dtype=torch.float32) * 0.1
     calib = torch.randn(32, in_features, dtype=torch.float32)
 
     conv = W6A8Converter(
         convrot=True,
-        convrot_group_size=64,
+        convrot_group_size=256,
         group_size=16,
         dynamic_convrot=False,
         no_learned_rounding=False,
@@ -82,13 +82,13 @@ def test_w6a8_adaround_optimizers_run_cleanly(opt_name):
 
 def test_w6a8_adaround_dualround_execution():
     torch.manual_seed(99)
-    out_features, in_features = 8, 64
+    out_features, in_features = 8, 256
     W = torch.randn(out_features, in_features, dtype=torch.float32) * 0.1
     calib = torch.randn(32, in_features, dtype=torch.float32)
 
     conv = W6A8Converter(
         convrot=True,
-        convrot_group_size=64,
+        convrot_group_size=256,
         group_size=16,
         dynamic_convrot=False,
         no_learned_rounding=False,

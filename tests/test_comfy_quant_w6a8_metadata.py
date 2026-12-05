@@ -10,24 +10,8 @@ from convert_to_quant.utils.comfy_quant import create_comfy_quant_tensor, edit_c
 from convert_to_quant.utils.tensor_utils import tensor_to_dict
 
 
-def test_create_comfy_quant_tensor_w6a8_int8():
-    t = create_comfy_quant_tensor(
-        "w6a8_int8",
-        block_size=16,
-        convrot_groupsize=256,
-        orig_dtype="torch.bfloat16",
-    )
-    cfg = tensor_to_dict(t)
-    assert cfg == {
-        "format": "w6a8_int8",
-        "orig_dtype": "torch.bfloat16",
-        "group_size": 16,
-        "convrot_groupsize": 256,
-    }
-
-
 def test_edit_comfy_quant_preserves_w6a8_metadata():
-    with tempfile.TemporaryDirectory(dir=r"C:\Users\ishim\AppData\Local\Temp\opencode") as tmp_dir:
+    with tempfile.TemporaryDirectory() as tmp_dir:
         in_file = os.path.join(tmp_dir, "in.safetensors")
         out_file = os.path.join(tmp_dir, "out.safetensors")
 

@@ -286,18 +286,25 @@ def convert_to_fp8_scaled(
             return INT4Converter(**int4_kwargs)
         elif fmt == "w6a8":
             from ..converters.w6a8_converter import W6A8Converter
+            excluded_keys = {"target_format", "scaling_mode", "primary_int8_convrot_compat"}
+            if not is_primary:
+                excluded_keys.add("block_size")
             w6a8_kwargs = {
                 k: v for k, v in kwargs.items()
-                if k not in ("target_format", "scaling_mode", "primary_int8_convrot_compat")
+                if k not in excluded_keys
             }
             w6a8_kwargs["convrot"] = True
+            w6a8_kwargs["dynamic_convrot"] = False
             if w6a8_kwargs.get("convrot_group_size") is None:
                 w6a8_kwargs["convrot_group_size"] = W6A8_DEFAULT_CONVROT_GROUP_SIZE
-            if w6a8_kwargs.get("block_size") is None:
+            if w6a8_kwargs.get("block_size") is None and "group_size" not in w6a8_kwargs:
                 w6a8_kwargs["group_size"] = W6A8_DEFAULT_GROUP_SIZE
             w6a8_kwargs["has_bias"] = True
             if overrides:
-                w6a8_kwargs.update({k: v for k, v in overrides.items() if k != "primary_int8_convrot_compat"})
+                filtered_overrides = {k: v for k, v in overrides.items() if k != "primary_int8_convrot_compat"}
+                if "group_size" in filtered_overrides and "block_size" not in filtered_overrides:
+                    w6a8_kwargs.pop("block_size", None)
+                w6a8_kwargs.update(filtered_overrides)
             return W6A8Converter(**w6a8_kwargs)
         else:
             return LearnedRoundingConverter(**kwargs)
@@ -573,6 +580,50 @@ def convert_to_fp8_scaled(
         is_w6a8 = layer_format == "w6a8"
         is_mxfp8 = layer_format == "mxfp8"
         is_nvfp4 = layer_format == "nvfp4"
+
+        # W6A8 requires K % 256 == 0 for comfy-kitchen fused ConvRot kernel;
+        # auto-fallback to INT8 rowwise + ConvRot-64 when K % 64 == 0, else skip.
+        if is_w6a8:
+            from ..utils.convrot import resolve_w6a8_convrot_group_size
+            in_features = original_tensor.shape[1]
+            w6a8_group_size = getattr(converter, "group_size", W6A8_DEFAULT_GROUP_SIZE)
+            w6a8_convrot_gs = resolve_w6a8_convrot_group_size(
+                in_features,
+                requested_group_size=getattr(converter, "convrot_group_size", W6A8_DEFAULT_CONVROT_GROUP_SIZE),
+                dynamic=False,
+            )
+            if in_features % 32 != 0 or in_features % w6a8_group_size != 0 or w6a8_convrot_gs is None:
+                if in_features % 64 == 0:
+                    if "w6a8_int8_convrot64_fallback" not in converters:
+                        converters["w6a8_int8_convrot64_fallback"] = create_converter_for_format(
+                            "int8",
+                            {
+                                "scaling_mode": "row",
+                                "convrot": True,
+                                "convrot_group_size": 64,
+                                "dynamic_convrot": False,
+                                "no_learned_rounding": getattr(converter, "no_learned_rounding", no_learned_rounding),
+                            },
+                            is_primary=False,
+                        )
+                    info(
+                        f"({i + 1}/{total_weights}) Falling back to INT8 rowwise + ConvRot-64 "
+                        f"(K={in_features} not divisible by 256 for W6A8): {key}"
+                    )
+                    converter = converters["w6a8_int8_convrot64_fallback"]
+                    is_w6a8 = False
+                    is_int8 = True
+                else:
+                    info(
+                        f"({i + 1}/{total_weights}) Skipping W6A8 (incompatible shape K={in_features} for "
+                        f"group_size={w6a8_group_size}, convrot_group_size={W6A8_DEFAULT_CONVROT_GROUP_SIZE}, "
+                        "and not divisible by 64 for INT8 ConvRot-64): "
+                        f"{key}"
+                    )
+                    new_tensors[key] = original_tensor.to(device="cpu")
+                    loader.mark_processed(key)
+                    skipped_count += 1
+                    continue
 
         # Extract block depth from key (look for .0. .1. etc patterns)
         depth = -1

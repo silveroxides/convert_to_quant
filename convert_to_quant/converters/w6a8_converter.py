@@ -43,7 +43,7 @@ class W6A8Converter(BaseLearnedConverter):
         convrot_group_size: int = W6A8_DEFAULT_CONVROT_GROUP_SIZE,
         group_size: int = W6A8_DEFAULT_GROUP_SIZE,
         block_size: Optional[int] = None,
-        dynamic_convrot: bool = True,
+        dynamic_convrot: bool = False,
         scale_dtype: torch.dtype = W6A8_SCALE_REL_DTYPE,
         scale_search: bool = True,
         device: Optional[str] = None,
@@ -107,6 +107,11 @@ class W6A8Converter(BaseLearnedConverter):
         if effective_group_size < 16 or effective_group_size % 16 != 0:
             raise ValueError(
                 f"W6A8 requires group_size >= 16 and divisible by 16, got {effective_group_size}"
+            )
+        if convrot_group_size != W6A8_DEFAULT_CONVROT_GROUP_SIZE:
+            raise ValueError(
+                f"W6A8 ConvRot requires convrot_group_size={W6A8_DEFAULT_CONVROT_GROUP_SIZE} "
+                f"(comfy-kitchen fused ConvRot kernel only supports group_size 256), got {convrot_group_size}"
             )
         if scale_dtype not in (torch.float8_e4m3fn, torch.float32):
             raise ValueError(f"W6A8 scale_dtype must be float8_e4m3fn or float32, got {scale_dtype}")
@@ -398,7 +403,8 @@ class W6A8Converter(BaseLearnedConverter):
         )
         if layer_convrot_gs is None:
             raise ValueError(
-                f"W6A8 ConvRot requires in_features ({K}) divisible by a power of 4 >= 4."
+                f"W6A8 ConvRot requires in_features ({K}) divisible by {W6A8_DEFAULT_CONVROT_GROUP_SIZE} "
+                "(comfy-kitchen fused ConvRot kernel only supports group_size 256)."
             )
         validate_w6a8_shape(K, self.group_size, layer_convrot_gs)
         self.last_group_size = layer_convrot_gs
