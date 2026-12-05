@@ -204,3 +204,43 @@ def test_cli_w6a8_with_custom_int8_preserves_group_size_and_skips_non256():
         assert "blocks.0.tiny_proj.comfy_quant" not in out
         assert out["blocks.0.tiny_proj.weight"].dtype == torch.bfloat16
         assert out["blocks.0.tiny_proj.weight"].shape == (16, 48)
+
+
+def test_exclude_layers_overrides_custom_layers():
+    from convert_to_quant.cli.main import get_parser, run_conversion
+
+    torch.manual_seed(17)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        in_file = os.path.join(tmp_dir, "in.safetensors")
+        out_file = os.path.join(tmp_dir, "out.safetensors")
+
+        tensors = {
+            "blocks.0.adaln_proj.linear.weight": torch.randn(16, 8, dtype=torch.bfloat16) * 0.05,
+            "blocks.0.attn.out_proj.weight": torch.randn(16, 256, dtype=torch.bfloat16) * 0.05,
+        }
+        save_file(tensors, in_file)
+
+        parser = get_parser()
+        args = parser.parse_args(
+            [
+                "-i", in_file, "-o", out_file,
+                "--w6a8", "--scaling_mode", "row", "--convrot", "--convrot-group-size", "256", "--simple",
+                "--comfy_quant",
+                "--exclude-layers", "(adaln)",
+                "--custom-layers", "(blocks[.]0[.])", "--custom-type", "int8",
+                "--custom-convrot", "--custom-convrot-group-size", "256", "--custom-simple",
+                "--device", "cpu", "--manual_seed", "42",
+            ]
+        )
+        run_conversion(args)
+        out = load_file(out_file)
+
+        # --exclude-layers "(adaln)" must override --custom-layers "(blocks[.]0[.])"
+        assert "blocks.0.adaln_proj.linear.comfy_quant" not in out
+        assert out["blocks.0.adaln_proj.linear.weight"].dtype == torch.bfloat16
+
+        # Non-excluded block 0 layer still gets custom INT8 + ConvRot-256
+        out_proj_meta = tensor_to_dict(out["blocks.0.attn.out_proj.comfy_quant"])
+        assert out_proj_meta["format"] == "int8_tensorwise"
+        assert out_proj_meta["convrot"] is True
+        assert out_proj_meta["convrot_groupsize"] == 256

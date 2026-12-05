@@ -473,18 +473,18 @@ def convert_to_fp8_scaled(
                 fmt = layer_settings["format"]
                 layer_format = resolve_layer_config_format(fmt)
 
-        # Check for custom pattern match (second priority, only if no layer_config match)
-        if not use_layer_config and custom_pattern and custom_pattern.search(key):
+        # Check --exclude-layers regex pattern (second priority: overrides --custom-layers and model filters)
+        if not use_layer_config and exclude_pattern and exclude_pattern.search(key):
+            exclusion_reason = "regex exclusion (--exclude-layers)"
+
+        # Check for custom pattern match (third priority: overrides built-in model filters, not --exclude-layers)
+        if not use_layer_config and not exclusion_reason and custom_pattern and custom_pattern.search(key):
             use_custom = True
             layer_format = custom_type
 
-        # Check --exclude-layers regex pattern (third priority, only if not custom/layer_config matched)
-        if not use_custom and not use_layer_config and exclude_pattern and exclude_pattern.search(key):
-            exclusion_reason = "regex exclusion (--exclude-layers)"
-
-        # Check exclusion filters (only matters if not custom matched and not layer_config matched)
+        # Check exclusion filters (only matters if not excluded, not custom matched, and not layer_config matched)
         # Uses MODEL_FILTERS registry for centralized filter definitions
-        if not use_custom and not use_layer_config:
+        if not exclusion_reason and not use_custom and not use_layer_config:
             for filter_name, skip_patterns in resolved_filter_patterns.items():
                 if skip_patterns and any(n in key for n in skip_patterns):
                     exclusion_reason = f"{filter_name} skip"
