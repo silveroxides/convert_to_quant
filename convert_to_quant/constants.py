@@ -409,6 +409,8 @@ SHAPE_PACKED_FORMATS = {"w4a8"}
 # runtime) but are NOT covered by AVOID_KEY_NAMES. Seeded alongside
 # AVOID_KEY_NAMES as base exclusions for shape-packed formats only.
 SHAPE_PACKED_AVOID_KEY_NAMES = [
+    # tok_embeddings : Mistral-native flat layout name for the token embedding table
+    "tok_embeddings",
     "pos_embed",
     "pos_emb",
     "patch_embed",
