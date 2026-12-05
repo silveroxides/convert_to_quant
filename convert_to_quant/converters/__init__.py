@@ -1,6 +1,7 @@
 """Converters package for convert_to_quant."""
 
 from .base_converter import BaseLearnedConverter
+from .int4_converter import INT4Converter
 from .learned_mxfp8 import LearnedMXFP8Converter
 from .learned_nvfp4 import LearnedNVFP4Converter
 from .learned_rounding import LearnedRoundingConverter
@@ -11,9 +12,12 @@ from .w4a8_convrot_converter import (
     dequantize_w4a8_convrot,
     quantize_w4a8_convrot,
 )
+from .w6a8_converter import W6A8Converter
 
 __all__ = [
     "BaseLearnedConverter",
+    "INT4Converter",
+    "W6A8Converter",
     "LearnedRoundingConverter",
     "NVFP4Converter",
     "quantize_nvfp4",

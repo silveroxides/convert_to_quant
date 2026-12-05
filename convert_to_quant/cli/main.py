@@ -112,9 +112,9 @@ def get_parser() -> MultiHelpArgumentParser:
     """Create and return the argument parser."""
     parser = MultiHelpArgumentParser(
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Convert safetensors weights to Scaled FP8 format.\n\n"
+        description="Convert safetensors weights to quantized formats (FP8, INT8, INT4, W6A8, NVFP4, MXFP8).\n\n"
         "Default behavior: FP8 quantization with per-tensor scaling.\n"
-        "For INT8 and other experimental options, see --help-experimental.\n"
+        "For INT8, INT4, W6A8, and other experimental options, see --help-experimental.\n"
         "For model-specific layer exclusions, see --help-filters.\n"
         "For advanced LR tuning and early stopping, see --help-advanced.\n"
         "For conversion and utility modes, see --help-modes.",
@@ -132,6 +132,14 @@ def get_parser() -> MultiHelpArgumentParser:
         "--comfy_quant", "--comfy-quant", action="store_true", dest="comfy_quant", help="Use Comfy quantization method."
     )
     parser.add_argument("--int8", action="store_true", help="Use INT8 block-wise quantization instead of FP8.")
+    parser.add_argument(
+        "--int4", action="store_true",
+        help="Use INT4 ConvRot W4A4 (4-bit weight, 4-bit activation) quantization with group-wise Hadamard rotation."
+    )
+    parser.add_argument(
+        "--w6a8", action="store_true",
+        help="Use W6A8 (6-bit uniform ConvRot weight, INT8 activation) quantization (ComfyUI w6a8_int8 format)."
+    )
     parser.add_argument(
         "--w4a8", action="store_true",
         help="Use W4A8-ConvRot (asym_w4a8_int8) quantization: 4-bit codebook weights + 8-bit dynamic activations with Hadamard rotation (group 256)."
@@ -165,7 +173,7 @@ def get_parser() -> MultiHelpArgumentParser:
         help="Path to tensorwise FP8 model to steal scales from (for --make-hybrid-mxfp8)."
     )
     parser.add_argument(
-        "--fallback", type=str, default=None, choices=["fp8", "int8", "mxfp8", "nvfp4", "w4a8"],
+        "--fallback", type=str, default=None, choices=["fp8", "int8", "mxfp8", "nvfp4", "int4", "w6a8", "w4a8"],
         help="Fallback quantization type for excluded layers (instead of keeping original precision)."
     )
     parser.add_argument(
@@ -186,7 +194,7 @@ def get_parser() -> MultiHelpArgumentParser:
         help="Regex for unquantized 2D weight keys that must retain their source dtype."
     )
     parser.add_argument(
-        "--custom-type", "--custom_type", type=str, default=None, dest="custom_type", choices=["fp8", "int8", "mxfp8", "nvfp4", "w4a8"],
+        "--custom-type", "--custom_type", type=str, default=None, dest="custom_type", choices=["fp8", "int8", "mxfp8", "nvfp4", "int4", "w6a8", "w4a8"],
         help="Quantization type for custom layer matches."
     )
     # Custom-type parameter overrides
@@ -280,6 +288,10 @@ def get_parser() -> MultiHelpArgumentParser:
     parser.add_argument(
         "--calib_cpu", "--calib-cpu", action="store_true", dest="calib_cpu", help=
         "Store calibration data cache on CPU instead of disk (when using --low-memory). Always True if --low-memory is not used."
+    )
+    parser.add_argument(
+        "--calib-scale", "--calib_scale", type=float, default=1.0, dest="calib_scale",
+        help="Calibration sample scaling multiplier."
     )
     parser.add_argument(
         "--manual_seed", "--manual-seed", type=int, default=-1, dest="manual_seed",
@@ -540,7 +552,7 @@ def run_conversion(args):
     if args.block_size is None:
         needs_block = (args.int8 and getattr(args, "scaling_mode", "tensor") != "tensor") or getattr(
             args, "scaling_mode", "tensor"
-        ) in ("block", "block2d", "block3d") or args.custom_type == "int8" or args.fallback == "int8"
+        ) in ("block", "block2d", "block3d")
         if needs_block:
             args.block_size = 128
 
@@ -833,6 +845,154 @@ def run_conversion(args):
             )
             return
 
+    # Handle INT4 ConvRot W4A4 quantization mode
+    if args.int4:
+        needs_mixing = args.custom_type or args.fallback or args.layer_config
+        if needs_mixing:
+            print("INT4 with custom/fallback/layer_config: using unified quantization path")
+            if not args.output:
+                base = os.path.splitext(args.input)[0]
+                args.output = f"{base}_int4_convrot_mixed.safetensors"
+            args.int8 = False
+        else:
+            if not args.output:
+                base = os.path.splitext(args.input)[0]
+                prefix = "simple_" if args.simple else "learned_"
+                filter_flags = extract_filter_flags(args)
+                has_filters = any(filter_flags.values())
+                has_custom = bool(args.custom_layers)
+                mixed_suffix = "mixed" if (has_filters or has_custom) else ""
+                args.output = f"{base}_{prefix}int4_convrot_w4a4{mixed_suffix}.safetensors"
+
+            if not os.path.exists(args.input):
+                print(f"Error: Input file not found: {args.input}")
+                return
+
+            if os.path.abspath(args.input) == os.path.abspath(args.output):
+                print("Error: Output file cannot be same as input.")
+                return
+
+            seed = int(torch.randint(0, 2**32 - 1, ()).item()) if args.manual_seed == -1 else args.manual_seed
+            print(f"Using seed: {seed}")
+            filter_flags = extract_filter_flags(args)
+
+            from ..formats.int4_conversion import convert_to_int4
+            convert_to_int4(
+                args.input,
+                args.output,
+                filter_flags=filter_flags,
+                exclude_layers=args.exclude_layers,
+                output_dtype=args.output_dtype,
+                preserve_layers=args.preserve_layers,
+                simple=args.simple,
+                convrot=True,
+                convrot_group_size=args.convrot_group_size,
+                dynamic_convrot=args.dynamic_convrot,
+                calib_scale=getattr(args, "calib_scale", 1.0),
+                device=args.device,
+                calib_samples=args.calib_samples,
+                seed=seed,
+                comfy_quant=args.comfy_quant,
+                save_quant_metadata=args.save_quant_metadata,
+                full_precision_matrix_mult=args.full_precision_matrix_mult,
+                low_memory=args.low_memory,
+                optimizer=args.optimizer,
+                num_iter=args.num_iter,
+                lr=args.lr,
+                lr_schedule=args.lr_schedule,
+                top_p=args.top_p,
+                min_k=args.min_k,
+                max_k=args.max_k,
+                full_matrix=args.full_matrix,
+                scale_optimization=args.scale_optimization,
+                use_speed=args.use_speed,
+                lr_gamma=args.lr_gamma,
+                lr_patience=args.lr_patience,
+                lr_factor=args.lr_factor,
+                lr_min=args.lr_min,
+                lr_cooldown=args.lr_cooldown,
+                lr_threshold=args.lr_threshold,
+                early_stop_loss=args.early_stop_loss,
+                early_stop_lr=args.early_stop_lr,
+                early_stop_stall=args.early_stop_stall,
+            )
+            return
+
+    # Handle W6A8 (w6a8_int8) ConvRot quantization mode
+    if args.w6a8:
+        needs_mixing = args.custom_type or args.fallback or args.layer_config
+        if needs_mixing:
+            print("W6A8 with custom/fallback/layer_config: using unified quantization path")
+            if not args.output:
+                base = os.path.splitext(args.input)[0]
+                args.output = f"{base}_w6a8_int8_mixed.safetensors"
+            args.int8 = False
+        else:
+            if not args.output:
+                base = os.path.splitext(args.input)[0]
+                prefix = "simple_" if args.simple else "learned_"
+                filter_flags = extract_filter_flags(args)
+                has_filters = any(filter_flags.values())
+                has_custom = bool(args.custom_layers)
+                mixed_suffix = "mixed" if (has_filters or has_custom) else ""
+                args.output = f"{base}_{prefix}w6a8_int8{mixed_suffix}.safetensors"
+
+            if not os.path.exists(args.input):
+                print(f"Error: Input file not found: {args.input}")
+                return
+
+            if os.path.abspath(args.input) == os.path.abspath(args.output):
+                print("Error: Output file cannot be same as input.")
+                return
+
+            seed = int(torch.randint(0, 2**32 - 1, ()).item()) if args.manual_seed == -1 else args.manual_seed
+            print(f"Using seed: {seed}")
+            filter_flags = extract_filter_flags(args)
+
+            from ..formats.w6a8_conversion import convert_to_w6a8
+            convert_to_w6a8(
+                args.input,
+                args.output,
+                filter_flags=filter_flags,
+                exclude_layers=args.exclude_layers,
+                output_dtype=args.output_dtype,
+                preserve_layers=args.preserve_layers,
+                simple=args.simple,
+                convrot=True,
+                group_size=args.block_size if args.block_size is not None else 16,
+                convrot_group_size=args.convrot_group_size,
+                dynamic_convrot=args.dynamic_convrot,
+                calib_scale=getattr(args, "calib_scale", 1.0),
+                device=args.device,
+                calib_samples=args.calib_samples,
+                calib_cpu=args.calib_cpu,
+                seed=seed,
+                comfy_quant=args.comfy_quant,
+                save_quant_metadata=args.save_quant_metadata,
+                full_precision_matrix_mult=args.full_precision_matrix_mult,
+                low_memory=args.low_memory,
+                optimizer=args.optimizer,
+                num_iter=args.num_iter,
+                lr=args.lr,
+                lr_schedule=args.lr_schedule,
+                top_p=args.top_p,
+                min_k=args.min_k,
+                max_k=args.max_k,
+                full_matrix=args.full_matrix,
+                scale_optimization=args.scale_optimization,
+                use_speed=args.use_speed,
+                lr_gamma=args.lr_gamma,
+                lr_patience=args.lr_patience,
+                lr_factor=args.lr_factor,
+                lr_min=args.lr_min,
+                lr_cooldown=args.lr_cooldown,
+                lr_threshold=args.lr_threshold,
+                early_stop_loss=args.early_stop_loss,
+                early_stop_lr=args.early_stop_lr,
+                early_stop_stall=args.early_stop_stall,
+            )
+            return
+
     # Handle legacy input scale addition mode (separate workflow)
     if args.legacy_input_add:
         if not args.output:
@@ -986,8 +1146,8 @@ def run_conversion(args):
         print("Note: --comfy_quant auto-enabled (required for --custom-type mixed precision)")
         args.comfy_quant = True
 
-    # Only check FP8 support if not using INT8/W4A8
-    if not args.int8 and not args.w4a8:
+    # Only check FP8 support if not using INT8/INT4/W6A8/W4A8
+    if not args.int8 and not args.int4 and not args.w6a8 and not args.w4a8:
         try:
             _ = torch.zeros(1, dtype=TARGET_FP8_DTYPE, device="cuda" if torch.cuda.is_available() else "cpu")
         except (RuntimeError, TypeError):
@@ -1043,7 +1203,11 @@ def run_conversion(args):
     # Call convert_to_fp8_scaled with explicit args (no **kwargs footgun)
     # Determine primary_format for NVFP4/MXFP8/W4A8 mode (when they fall through here)
     primary_format = None
-    if args.nvfp4 and (args.custom_type or args.fallback):
+    if args.int4:
+        primary_format = "int4"
+    elif args.w6a8:
+        primary_format = "w6a8"
+    elif args.nvfp4 and (args.custom_type or args.fallback):
         primary_format = "nvfp4"
     elif args.mxfp8 and (args.custom_type or args.fallback):
         primary_format = "mxfp8"

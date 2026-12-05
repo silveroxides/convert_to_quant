@@ -14,6 +14,8 @@ from ..constants import MODEL_FILTERS
 # Arguments categorized for multi-section help output
 
 EXPERIMENTAL_ARGS = {
+    "int4",
+    "w6a8",
     "int8",
     "nvfp4",
     "mxfp8",
@@ -248,7 +250,7 @@ class MultiHelpArgumentParser(argparse.ArgumentParser):
         print("-" * 40)
 
         format_args = [
-            "int8", "nvfp4", "mxfp8", "w4a8", "convrot", "convrot_group_size", "dynamic_convrot", "make_hybrid_mxfp8", "tensor_scales_path", "fallback",
+            "int4", "w6a8", "w4a8", "int8", "nvfp4", "mxfp8", "convrot", "convrot_group_size", "dynamic_convrot", "make_hybrid_mxfp8", "tensor_scales_path", "fallback",
             "block_size", "scaling_mode"
         ]
         for action in self._all_actions:
@@ -519,7 +521,7 @@ class MultiHelpArgumentParser(argparse.ArgumentParser):
         formatter.add_text("  --help-learned, -hl         Show learned rounding optimization options")
         formatter.add_text("                              (optimizer, num_iter, lr, top_p, etc.)")
         formatter.add_text("  --help-experimental, -he    Show experimental quantization options")
-        formatter.add_text("                              (int8, nvfp4, mxfp8, custom-layers, etc.)")
+        formatter.add_text("                              (int8, int4, w6a8, nvfp4, mxfp8, custom-layers, etc.)")
         formatter.add_text("  --help-filters, -hf         Show model-specific exclusion filters")
         formatter.add_text("                              (t5xxl, hunyuan, wan, qwen, etc.)")
         formatter.add_text("  --help-advanced, -ha        Show advanced LR tuning and early stopping")
