@@ -17,22 +17,7 @@ import torch
 from safetensors.torch import save_file
 
 from ..config.layer_config import get_layer_settings
-from ..constants import (
-    COMPUTE_DTYPE,
-    FP8_MAX,
-    FP8_MIN,
-    INT8_SYMMETRIC_MAX,
-    NORMALIZE_SCALES_ENABLED,
-    SCALE_DTYPE,
-    T5XXL_REMOVE_KEY_NAMES,
-    TARGET_FP8_DTYPE,
-    TARGET_INT4_DTYPE,
-    TARGET_INT8_DTYPE,
-    TARGET_W6A8_DTYPE,
-    W6A8_DEFAULT_CONVROT_GROUP_SIZE,
-    W6A8_DEFAULT_GROUP_SIZE,
-    resolve_model_filter_patterns,
-)
+from ..constants import COMPUTE_DTYPE, FP8_MAX, FP8_MIN, INT8_SYMMETRIC_MAX, NORMALIZE_SCALES_ENABLED, SCALE_DTYPE, T5XXL_REMOVE_KEY_NAMES, TARGET_FP8_DTYPE, TARGET_INT4_DTYPE, TARGET_INT8_DTYPE, TARGET_W6A8_DTYPE, W6A8_DEFAULT_CONVROT_GROUP_SIZE, W6A8_DEFAULT_GROUP_SIZE, resolve_model_filter_patterns
 from ..converters.learned_mxfp8 import LearnedMXFP8Converter
 from ..converters.learned_nvfp4 import LearnedNVFP4Converter
 from ..converters.learned_rounding import LearnedRoundingConverter
@@ -253,14 +238,16 @@ def convert_to_fp8_scaled(
         if fmt == "mxfp8":
             # MXFP8 has fixed block_size=32, remove incompatible kwargs
             mxfp8_kwargs = {
-                k: v for k, v in kwargs.items()
+                k: v
+                for k, v in kwargs.items()
                 if k not in ("target_format", "scaling_mode", "block_size", "primary_int8_convrot_compat")
             }
             return LearnedMXFP8Converter(**mxfp8_kwargs)
         elif fmt == "nvfp4":
             # NVFP4 has fixed block_size=16, remove incompatible kwargs
             nvfp4_kwargs = {
-                k: v for k, v in kwargs.items()
+                k: v
+                for k, v in kwargs.items()
                 if k not in ("target_format", "scaling_mode", "block_size", "primary_int8_convrot_compat")
             }
             return LearnedNVFP4Converter(**nvfp4_kwargs)
@@ -275,7 +262,8 @@ def convert_to_fp8_scaled(
                 grp_size = 64
 
             int4_kwargs = {
-                k: v for k, v in kwargs.items()
+                k: v
+                for k, v in kwargs.items()
                 if k not in ("target_format", "scaling_mode", "block_size", "primary_int8_convrot_compat")
             }
             int4_kwargs["convrot"] = True
@@ -289,10 +277,7 @@ def convert_to_fp8_scaled(
             excluded_keys = {"target_format", "scaling_mode", "primary_int8_convrot_compat"}
             if not is_primary:
                 excluded_keys.add("block_size")
-            w6a8_kwargs = {
-                k: v for k, v in kwargs.items()
-                if k not in excluded_keys
-            }
+            w6a8_kwargs = {k: v for k, v in kwargs.items() if k not in excluded_keys}
             w6a8_kwargs["convrot"] = True
             w6a8_kwargs["dynamic_convrot"] = False
             if w6a8_kwargs.get("convrot_group_size") is None:
@@ -639,9 +624,7 @@ def convert_to_fp8_scaled(
             and not getattr(converter, "dynamic_convrot", False)
         )
         if (
-            not target_primary_int8_convrot
-            and hasattr(converter, "convrot")
-            and getattr(converter, "convrot")
+            not target_primary_int8_convrot and hasattr(converter, "convrot") and getattr(converter, "convrot")
             and getattr(converter, "scaling_mode", "") == "row"
         ):
             in_features = original_tensor.shape[1]
@@ -759,7 +742,8 @@ def convert_to_fp8_scaled(
                 comfy_quant_format = "mxfp8"
                 block_size_for_meta = 32  # MXFP8 fixed block size
                 comfy_quant_tensor = create_comfy_quant_tensor(
-                    "mxfp8", block_size=32,
+                    "mxfp8",
+                    block_size=32,
                     full_precision_matrix_mult=layer_full_precision_mm if layer_full_precision_mm else None,
                     orig_dtype=quantized_orig_dtype,
                 )
@@ -770,7 +754,8 @@ def convert_to_fp8_scaled(
                 comfy_quant_format = "nvfp4"
                 block_size_for_meta = 16  # NVFP4 fixed block size
                 comfy_quant_tensor = create_comfy_quant_tensor(
-                    "nvfp4", block_size=16,
+                    "nvfp4",
+                    block_size=16,
                     full_precision_matrix_mult=layer_full_precision_mm if layer_full_precision_mm else None,
                     orig_dtype=quantized_orig_dtype,
                 )
@@ -778,7 +763,8 @@ def convert_to_fp8_scaled(
                 new_tensors[f"{base_name}.weight_scale"] = dequant_s.to(device="cpu", dtype=SCALE_DTYPE).detach().clone()
                 comfy_quant_format = "convrot_w4a4"
                 block_size_for_meta = None
-                resolved_groupsize = getattr(converter, "last_group_size", None) or getattr(converter, "convrot_group_size", convrot_group_size)
+                resolved_groupsize = getattr(converter, "last_group_size",
+                                             None) or getattr(converter, "convrot_group_size", convrot_group_size)
                 comfy_quant_tensor = create_comfy_quant_tensor(
                     "convrot_w4a4",
                     convrot=True,
@@ -788,10 +774,13 @@ def convert_to_fp8_scaled(
                 )
             elif is_w6a8:
                 new_tensors[f"{base_name}.weight_s_rel"] = w6a8_s_rel.to(device="cpu").detach().clone()
-                new_tensors[f"{base_name}.weight_s_channel"] = w6a8_s_channel.to(device="cpu", dtype=SCALE_DTYPE).detach().clone()
+                new_tensors[f"{base_name}.weight_s_channel"] = w6a8_s_channel.to(device="cpu",
+                                                                                 dtype=SCALE_DTYPE).detach().clone()
                 comfy_quant_format = "w6a8_int8"
-                block_size_for_meta = getattr(converter, "last_quant_group_size", None) or getattr(converter, "group_size", W6A8_DEFAULT_GROUP_SIZE)
-                w6a8_convrot_groupsize = getattr(converter, "last_group_size", None) or getattr(converter, "convrot_group_size", W6A8_DEFAULT_CONVROT_GROUP_SIZE)
+                block_size_for_meta = getattr(converter, "last_quant_group_size",
+                                              None) or getattr(converter, "group_size", W6A8_DEFAULT_GROUP_SIZE)
+                w6a8_convrot_groupsize = getattr(converter, "last_group_size", None
+                                                 ) or getattr(converter, "convrot_group_size", W6A8_DEFAULT_CONVROT_GROUP_SIZE)
                 comfy_quant_tensor = create_comfy_quant_tensor(
                     "w6a8_int8",
                     block_size=block_size_for_meta,
@@ -812,9 +801,11 @@ def convert_to_fp8_scaled(
 
                 # Use correct INT8 format
                 comfy_quant_tensor = create_comfy_quant_tensor(
-                    comfy_quant_format, block_size=block_size_for_meta,
+                    comfy_quant_format,
+                    block_size=block_size_for_meta,
                     full_precision_matrix_mult=layer_full_precision_mm if layer_full_precision_mm else None,
-                    convrot=convrot_applied, convrot_groupsize=convrot_group_size if convrot_applied else None,
+                    convrot=convrot_applied,
+                    convrot_groupsize=convrot_group_size if convrot_applied else None,
                     per_row=per_row if converter.scaling_mode == "row" else None,
                     orig_dtype=quantized_orig_dtype,
                 )
@@ -850,7 +841,8 @@ def convert_to_fp8_scaled(
                 block_size_for_meta = fp8_block_size
 
                 comfy_quant_tensor = create_comfy_quant_tensor(
-                    fp8_format, block_size=fp8_block_size,
+                    fp8_format,
+                    block_size=fp8_block_size,
                     full_precision_matrix_mult=layer_full_precision_mm if layer_full_precision_mm else None,
                     orig_dtype=quantized_orig_dtype,
                 )
@@ -867,7 +859,9 @@ def convert_to_fp8_scaled(
                 # Reconstruct the dict that was used to create the tensor
                 meta_entry = {"format": comfy_quant_format}
                 meta_entry["orig_dtype"] = quantized_orig_dtype
-                block_based_formats = {"int8_blockwise", "float8_e4m3fn_blockwise", "mxfp8", "nvfp4", "w6a8_int8", "asym_w4a8_int8"}
+                block_based_formats = {
+                    "int8_blockwise", "float8_e4m3fn_blockwise", "mxfp8", "nvfp4", "w6a8_int8", "asym_w4a8_int8"
+                }
                 if block_size_for_meta is not None and comfy_quant_format in block_based_formats:
                     meta_entry["group_size"] = block_size_for_meta
                 if layer_full_precision_mm:
@@ -1041,6 +1035,7 @@ def convert_to_fp8_scaled(
         resolved_output_dtype,
         preserve_pattern,
         filter_flags,
+        exclude_pattern=exclude_pattern,
     )
     if cast_count:
         info(f"Converted {cast_count} unquantized 2D weight tensors to the output dtype policy")

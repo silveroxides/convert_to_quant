@@ -363,6 +363,7 @@ def convert_to_mxfp8(
         resolved_output_dtype,
         preserve_pattern,
         active_filters,
+        exclude_pattern=exclude_regex_pattern,
     )
     if cast_count:
         info(f"Converted {cast_count} unquantized 2D weight tensors to the output dtype policy")
