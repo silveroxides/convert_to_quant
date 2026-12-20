@@ -36,7 +36,9 @@ from convert_to_quant.formats.nvfp4_conversion import convert_to_nvfp4
 
 def _has_quant_artifacts(tensors: dict, base: str) -> bool:
     """Return True if any quantization artifact exists for a given base name."""
-    return any(k.startswith(base + ".") and k != base + ".weight" for k in tensors if k not in (base + ".weight", base + ".bias"))
+    return any(
+        k.startswith(base + ".") and k != base + ".weight" for k in tensors if k not in (base + ".weight", base + ".bias")
+    )
 
 
 def _is_quantized(tensors: dict, base: str) -> bool:
@@ -237,6 +239,7 @@ _MXFP8_KWARGS = dict(
 
 
 class TestFilterFlags(unittest.TestCase):
+
     def setUp(self):
         self.input_file = "_test_filter_input.safetensors"
         self.output_file = "_test_filter_output.safetensors"
@@ -334,7 +337,10 @@ class TestFilterFlags(unittest.TestCase):
     # 4. --anima filter (highprec) — FP8 path
     # ------------------------------------------------------------------
 
-    ANIMA_SKIPPED = ["net.blocks.0.attn", "net.blocks.1.adaln_modulation", "final_layer.linear", "llm_adapter.proj", "t_embedder.mlp.0", "x_embedder.proj"]
+    ANIMA_SKIPPED = [
+        "net.blocks.0.attn", "net.blocks.1.adaln_modulation", "final_layer.linear", "llm_adapter.proj", "t_embedder.mlp.0",
+        "x_embedder.proj"
+    ]
     ANIMA_KEPT = ["transformer.blocks.2.attn.qkv", "net.blocks.2.attn"]
 
     def test_fp8_anima_flag_skips_highprec_layers(self):
@@ -585,7 +591,9 @@ class TestFilterFlags(unittest.TestCase):
         # qwen35 uses exclude — use a separate output file to avoid Windows
         # file-lock when calling _run_fp8 twice in the same test method
         out = self._run_fp8({"qwen35": True})
-        self.assertFalse(_is_quantized(out, "model.layers.0.attn"), "exclude (qwen35): model.layers.0.attn must not be quantized")
+        self.assertFalse(
+            _is_quantized(out, "model.layers.0.attn"), "exclude (qwen35): model.layers.0.attn must not be quantized"
+        )
 
     # ------------------------------------------------------------------
     # 11. --exclude-layers regex (FP8 path)
@@ -611,7 +619,7 @@ class TestFilterFlags(unittest.TestCase):
             if key in model:
                 orig = model[key]
                 self.assertEqual(out[key].shape, orig.shape, f"Shape mismatch for skipped {key}")
-                self.assertEqual(out[key].dtype, torch.bfloat16, f"Output dtype mismatch for skipped {key}")
+                self.assertEqual(out[key].dtype, orig.dtype, f"Output dtype mismatch for skipped {key}")
 
     def test_fp8_3d_4d_shape_preserved(self):
         """3D and 4D tensors must be copied with original shape and dtype."""

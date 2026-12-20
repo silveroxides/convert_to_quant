@@ -215,9 +215,7 @@ def convert_to_w6a8(
             requested_group_size=convrot_group_size,
             dynamic=dynamic_convrot,
         )
-        w6a8_compatible = (
-            in_features % 32 == 0 and in_features % group_size == 0 and resolved_convrot_gs is not None
-        )
+        w6a8_compatible = (in_features % 32 == 0 and in_features % group_size == 0 and resolved_convrot_gs is not None)
         use_int8_convrot64_fallback = (not w6a8_compatible) and (in_features % 64 == 0)
         if not w6a8_compatible and not use_int8_convrot64_fallback:
             info(
@@ -378,6 +376,7 @@ def convert_to_w6a8(
         resolved_output_dtype,
         preserve_compiled,
         filter_flags,
+        exclude_pattern=exclude_pattern,
     )
     if cast_count > 0:
         info(f"Cast {cast_count} unquantized tensors to {resolved_output_dtype}.")

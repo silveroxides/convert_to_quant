@@ -28,6 +28,7 @@ def _model():
 
 
 class TestOutputDtype(unittest.TestCase):
+
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.input_file = os.path.join(self.temp_dir.name, "input.safetensors")
@@ -40,7 +41,7 @@ class TestOutputDtype(unittest.TestCase):
         tensors = load_file(output_file)
         quant_base = "blocks.0.attn.wq"
 
-        self.assertEqual(tensors["txtfusion.layerwise_blocks.0.attn.wq.weight"].dtype, torch.bfloat16)
+        self.assertEqual(tensors["txtfusion.layerwise_blocks.0.attn.wq.weight"].dtype, torch.float32)
         self.assertEqual(tensors["txtfusion.projector.weight"].dtype, torch.float32)
         self.assertEqual(tensors["first.weight"].dtype, torch.bfloat16)
         self.assertEqual(tensors["conv.weight"].dtype, torch.float32)
@@ -172,9 +173,9 @@ class TestOutputDtype(unittest.TestCase):
 
         for key in preserved_keys:
             self.assertEqual(tensors[key].dtype, torch.float32)
-        self.assertEqual(tensors[converted_key].dtype, torch.bfloat16)
+        self.assertEqual(tensors[converted_key].dtype, torch.float32)
 
-    def test_qwen_vlm_preserves_excluded_2d_weights_as_bfloat16(self):
+    def test_qwen_vlm_preserves_excluded_2d_weights_source_dtype(self):
         tensors = {
             "model.language_model.layers.34.attn.weight": torch.randn(2, 2, dtype=torch.float32),
             "model.language_model.layers.35.attn.weight": torch.randn(2, 2, dtype=torch.float32),
@@ -192,10 +193,63 @@ class TestOutputDtype(unittest.TestCase):
         )
 
         self.assertEqual(tensors["model.language_model.layers.34.attn.weight"].dtype, torch.float16)
-        self.assertEqual(tensors["model.language_model.layers.35.attn.weight"].dtype, torch.bfloat16)
-        self.assertEqual(tensors["model.visual.blocks.23.attn.weight"].dtype, torch.bfloat16)
-        self.assertEqual(tensors["model.mtp.layers.2.attn.weight"].dtype, torch.bfloat16)
+        self.assertEqual(tensors["model.language_model.layers.35.attn.weight"].dtype, torch.float32)
+        self.assertEqual(tensors["model.visual.blocks.23.attn.weight"].dtype, torch.float32)
+        self.assertEqual(tensors["model.mtp.layers.2.attn.weight"].dtype, torch.float32)
         self.assertEqual(tensors["model.visual.patch_embed.proj.weight"].dtype, torch.float32)
+
+    def test_exclude_layers_preserves_source_dtype(self):
+        import re
+
+        excluded_key = "excluded.layer.weight"
+        avoid_key = "blocks.0.norm.weight"
+        filter_excluded_key = "blocks.0.layernorm.weight"
+        unquantized_key = "other.unquantized.weight"
+        tensors = {
+            excluded_key: torch.randn(64, 64, dtype=torch.float16),
+            avoid_key: torch.randn(64, 64, dtype=torch.float16),
+            filter_excluded_key: torch.randn(64, 64, dtype=torch.float16),
+            unquantized_key: torch.randn(64, 64, dtype=torch.float32),
+        }
+        cast_unquantized_weights(
+            tensors,
+            quantized_weight_keys=set(),
+            output_dtype="bfloat16",
+            preserve_pattern=None,
+            filter_flags={"hunyuan": True},
+            exclude_pattern=re.compile(r"^excluded\."),
+        )
+        self.assertEqual(tensors[excluded_key].dtype, torch.float16)
+        self.assertEqual(tensors[avoid_key].dtype, torch.float16)
+        self.assertEqual(tensors[filter_excluded_key].dtype, torch.float16)
+        self.assertEqual(tensors[unquantized_key].dtype, torch.bfloat16)
+
+        input_file = os.path.join(self.temp_dir.name, "exclude_input.safetensors")
+        output_file = os.path.join(self.temp_dir.name, "exclude_fp8.safetensors")
+        save_file(
+            {
+                "blocks.0.attn.wq.weight": torch.randn(64, 64, dtype=torch.float32),
+                excluded_key: torch.randn(64, 64, dtype=torch.float16),
+                unquantized_key: torch.randn(64, 64, dtype=torch.float32),
+            },
+            input_file,
+        )
+        convert_to_fp8_scaled(
+            input_file,
+            output_file,
+            comfy_quant=True,
+            filter_flags={"krea2": True},
+            calib_samples=4,
+            seed=0,
+            no_learned_rounding=True,
+            device="cpu",
+            scaling_mode="tensor",
+            output_dtype="bfloat16",
+            exclude_layers=r"^excluded\.",
+        )
+        out_tensors = load_file(output_file)
+        self.assertEqual(out_tensors[excluded_key].dtype, torch.float16)
+        self.assertEqual(out_tensors[unquantized_key].dtype, torch.float8_e4m3fn)
 
 
 if __name__ == "__main__":

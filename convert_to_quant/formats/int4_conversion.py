@@ -6,7 +6,6 @@ group-wise Hadamard rotation and row-wise symmetric INT4 scaling
 for ComfyUI convrot_w4a4 inference.
 """
 
-import gc
 import os
 import re
 from typing import Dict, Optional
@@ -14,18 +13,12 @@ from typing import Dict, Optional
 import torch
 from safetensors.torch import save_file
 
-from ..constants import (
-    AVOID_KEY_NAMES,
-    COMPUTE_DTYPE,
-    SCALE_DTYPE,
-    resolve_model_filter_patterns,
-)
+from ..constants import COMPUTE_DTYPE, SCALE_DTYPE, resolve_model_filter_patterns
 from ..converters.int4_converter import INT4Converter
-from ..utils.comfy_quant import create_comfy_quant_tensor, should_skip_layer_for_performance
-from ..utils.logging import error, info, log_debug, minimal, verbose, warning
+from ..utils.comfy_quant import create_comfy_quant_tensor
+from ..utils.logging import error, info, log_debug, minimal
 from ..utils.memory_efficient_loader import UnifiedSafetensorsLoader
 from ..utils.output_dtype import cast_unquantized_weights, compile_preserve_layers, resolve_output_dtype
-from ..utils.tensor_utils import dict_to_tensor
 
 
 @log_debug
@@ -236,6 +229,7 @@ def convert_to_int4(
         resolved_output_dtype,
         preserve_compiled,
         filter_flags,
+        exclude_pattern=exclude_pattern,
     )
     if cast_count > 0:
         info(f"Cast {cast_count} unquantized tensors to {resolved_output_dtype}.")
