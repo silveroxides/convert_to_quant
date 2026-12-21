@@ -7,47 +7,28 @@ with SVD-based optimization. Inherits from BaseLearnedConverter.
 
 import gc
 import math
-from typing import (
-    Dict,
-    Optional,
-    Tuple,
-)
+from typing import Dict, Optional, Tuple
 
 import torch
-from torch.optim import (
-    AdamW,
-    RAdam,
-)
+from torch.optim import AdamW, RAdam
 from tqdm import tqdm
 
 from ..comfy.quant_ops import BlockWiseINT8Layout
-from ..constants import (
-    COMPUTE_DTYPE,
-    FP8_MAX,
-    INT8_SYMMETRIC_MAX,
-    SCALE_DTYPE,
-    TARGET_FP8_DTYPE,
-    TARGET_INT8_DTYPE,
-)
+from ..constants import COMPUTE_DTYPE, FP8_MAX, INT8_SYMMETRIC_MAX, SCALE_DTYPE, TARGET_FP8_DTYPE, TARGET_INT8_DTYPE
 from ..pinned_transfer import transfer_to_gpu_pinned
-from ..utils.logging import (
-    debug,
-    info,
-    verbose,
-)
+from ..utils.logging import debug, info, verbose
 from .base_converter import BaseLearnedConverter
 
 
-def _quantize_convrot_int8_rowwise(
-    tensor: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
+def _quantize_convrot_int8_rowwise(tensor: torch.Tensor, ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize already-rotated weights with the ConvRot row-wise contract."""
     abs_max = tensor.abs().amax(dim=-1, keepdim=True)
     scale = (abs_max.float() / 127.0).clamp(min=1e-30)
     scale_for_math = scale.to(device=tensor.device, dtype=tensor.dtype)
     scale_for_math = torch.where(
         scale_for_math == 0,
-        torch.full_like(scale_for_math, torch.finfo(tensor.dtype).tiny),
+        torch.full_like(scale_for_math,
+                        torch.finfo(tensor.dtype).tiny),
         scale_for_math,
     )
     qdata = (tensor / scale_for_math).round().clamp(-128.0, 127.0).to(torch.int8)
@@ -397,9 +378,7 @@ class LearnedRoundingConverter(BaseLearnedConverter):
         self, W_float32: torch.Tensor, scale: torch.Tensor, U_k: torch.Tensor, Vh_k: torch.Tensor
     ) -> torch.Tensor:
         """FP8 optimization using ProdigyPlusScheduleFree optimizer."""
-        from prodigyplus.prodigy_plus_schedulefree import (
-            ProdigyPlusScheduleFree,
-        )
+        from prodigyplus.prodigy_plus_schedulefree import ProdigyPlusScheduleFree
 
         M, N = W_float32.shape
         W_scaled = W_float32 * scale
@@ -694,6 +673,8 @@ class LearnedRoundingConverter(BaseLearnedConverter):
         orig_top_p = self.top_p
         orig_max_k = self.max_k
         orig_min_k = self.min_k
+        orig_device = self.device
+        cpu_fallback_used = False
         self.calib_scale = 1.0
 
         try:
@@ -707,11 +688,8 @@ class LearnedRoundingConverter(BaseLearnedConverter):
 
                     # Determine if we should optimize
                     targeted_simple_convrot = (
-                        self.primary_int8_convrot_compat
-                        and self.target_format == "int8"
-                        and self.scaling_mode == "row"
-                        and self.convrot
-                        and self.no_learned_rounding
+                        self.primary_int8_convrot_compat and self.target_format == "int8" and self.scaling_mode == "row"
+                        and self.convrot and self.no_learned_rounding
                     )
                     if torch.all(W_float32 == 0) and not targeted_simple_convrot:
                         verbose("  - Tensor is all zeros, skipping optimization.")
@@ -824,6 +802,15 @@ class LearnedRoundingConverter(BaseLearnedConverter):
 
                     # Check for fatal failure (too many attempts or params reached floor)
                     if attempt >= max_attempts or (self.max_k < 1 and self.min_k < 1 and self.top_p < 1e-4):
+                        if self.target_format == "int8" and self.device == "cuda" and not cpu_fallback_used:
+                            cpu_fallback_used = True
+                            self.device = "cpu"
+                            self.top_p = orig_top_p
+                            self.max_k = orig_max_k
+                            self.min_k = orig_min_k
+                            self.calib_scale = 1.0
+                            verbose("    - [OOM Fallback] GPU OOM persisted for INT8 layer; retrying this layer on CPU.")
+                            continue
                         verbose(
                             f"    - [OOM Error] OOM mitigation failed (attempt {attempt}/{max_attempts}, max_k: {self.max_k}). Re-raising OOM."
                         )
@@ -833,6 +820,7 @@ class LearnedRoundingConverter(BaseLearnedConverter):
 
         finally:
             # Restore State
+            self.device = orig_device
             self.top_p = orig_top_p
             self.max_k = orig_max_k
             self.min_k = orig_min_k
@@ -857,19 +845,60 @@ class LearnedRoundingConverter(BaseLearnedConverter):
 
         # Select quantization backend
         # Use BlockWiseINT8Layout (blockwise backend from quant_ops.py)
-        qdata, layout_params = BlockWiseINT8Layout.quantize(W_float32, block_size=self.block_size, is_weight=True)
-        scale = layout_params["scale"]  # Shape: (M//block_size, N//block_size)
+        chunk_rows = self._compute_chunk_rows(M, N, step=self.block_size)
+        run_learned = not self.no_learned_rounding and self.num_iter > 0
+        dequantized_weight = None
+
+        if chunk_rows < M:
+            verbose(
+                f"    - Processing INT8 blockwise quantization in row chunks of {chunk_rows}/{M} (budget={self.chunk_budget})..."
+            )
+            qdata = torch.empty((M, N), dtype=torch.int8, device=self.device)
+            scale = torch.empty((M // self.block_size, N // self.block_size), dtype=torch.float32, device=self.device)
+            if not run_learned:
+                dequantized_weight = torch.empty((M, N), dtype=COMPUTE_DTYPE, device=self.device)
+            for r0 in range(0, M, chunk_rows):
+                r1 = min(r0 + chunk_rows, M)
+                b0 = r0 // self.block_size
+                b1 = r1 // self.block_size
+                qc, lp = BlockWiseINT8Layout.quantize(W_float32[r0:r1], block_size=self.block_size, is_weight=True)
+                sc = lp["scale"]
+                qdata[r0:r1] = qc
+                scale[b0:b1] = sc
+                if dequantized_weight is not None:
+                    dequantized_weight[r0:r1] = BlockWiseINT8Layout.dequantize(
+                        qc, sc, self.block_size, is_weight=True, orig_dtype=COMPUTE_DTYPE
+                    )
+                del qc, lp, sc
+            if self.device == "cuda" and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        else:
+            qdata, layout_params = BlockWiseINT8Layout.quantize(W_float32, block_size=self.block_size, is_weight=True)
+            scale = layout_params["scale"]  # Shape: (M//block_size, N//block_size)
 
         # Optional: Apply learned rounding optimization for INT8
         # INT8 Specific Optimization Logic
-        if not self.no_learned_rounding and self.num_iter > 0:
+        if run_learned:
             verbose("    - Applying learned rounding optimization for INT8...")
             qdata, scale = self._optimize_int8_learned_rounding(W_float32, qdata, scale)
 
         # Dequantize to get the reconstructed weight for bias correction
-        dequantized_weight = BlockWiseINT8Layout.dequantize(
-            qdata, scale, self.block_size, is_weight=True, orig_dtype=COMPUTE_DTYPE
-        )
+        if dequantized_weight is None:
+            if chunk_rows < M:
+                dequantized_weight = torch.empty((M, N), dtype=COMPUTE_DTYPE, device=self.device)
+                for r0 in range(0, M, chunk_rows):
+                    r1 = min(r0 + chunk_rows, M)
+                    b0 = r0 // self.block_size
+                    b1 = r1 // self.block_size
+                    dequantized_weight[r0:r1] = BlockWiseINT8Layout.dequantize(
+                        qdata[r0:r1], scale[b0:b1], self.block_size, is_weight=True, orig_dtype=COMPUTE_DTYPE
+                    )
+                if self.device == "cuda" and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            else:
+                dequantized_weight = BlockWiseINT8Layout.dequantize(
+                    qdata, scale, self.block_size, is_weight=True, orig_dtype=COMPUTE_DTYPE
+                )
 
         # Clean up
         del W_float32
@@ -888,17 +917,17 @@ class LearnedRoundingConverter(BaseLearnedConverter):
         Uses TensorWiseINT8Layout which handles both global and per-row scales.
         """
         from ..comfy.quant_ops import TensorWiseINT8Layout
-        from ..utils.convrot import (
-            build_hadamard,
-            rotate_weight,
-        )
+        from ..utils.convrot import build_hadamard, rotate_weight
+
+        M, N = W_float32.shape
+        chunk_rows = self._compute_chunk_rows(M, N, step=1)
+        use_chunking = chunk_rows < M
 
         # Apply ConvRot if enabled and we're doing row-wise quantization
         convrot_applied = False
         target_convrot_applied = False
         layer_group_size = self.convrot_group_size
         if self.convrot and self.scaling_mode == "row":
-            M, N = W_float32.shape
             if self.dynamic_convrot:
                 from ..utils.convrot import find_max_compatible_group_size
                 layer_group_size = find_max_compatible_group_size(N, min_group_size=self.convrot_group_size)
@@ -910,7 +939,20 @@ class LearnedRoundingConverter(BaseLearnedConverter):
             if layer_group_size is not None and N % layer_group_size == 0:
                 try:
                     H = build_hadamard(layer_group_size, device=self.device, dtype=COMPUTE_DTYPE)
-                    W_float32 = rotate_weight(W_float32, H, layer_group_size)
+                    if use_chunking:
+                        verbose(
+                            f"    - Processing INT8 ConvRot rotation in row chunks of {chunk_rows}/{M} (budget={self.chunk_budget})..."
+                        )
+                        W_rot = torch.empty_like(W_float32)
+                        for r0 in range(0, M, chunk_rows):
+                            r1 = min(r0 + chunk_rows, M)
+                            W_rot[r0:r1] = rotate_weight(W_float32[r0:r1], H, layer_group_size)
+                        W_float32 = W_rot
+                        del W_rot
+                        if self.device == "cuda" and torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                    else:
+                        W_float32 = rotate_weight(W_float32, H, layer_group_size)
                     verbose(f"    - Applied ConvRot Hadamard rotation (group_size={layer_group_size}).")
                     convrot_applied = True
                     if self.primary_int8_convrot_compat and not self.dynamic_convrot:
@@ -919,39 +961,75 @@ class LearnedRoundingConverter(BaseLearnedConverter):
                 except Exception as e:
                     verbose(f"    - WARNING: Failed to apply ConvRot: {e}")
             else:
-                verbose(
-                    f"    - WARNING: Skipping ConvRot: in_features ({N}) not divisible by group_size ({layer_group_size})."
-                )
+                verbose(f"    - WARNING: Skipping ConvRot: in_features ({N}) not divisible by group_size ({layer_group_size}).")
 
         # Phase 2: Calibration Data Management
         X_rot, Y_ref, H_mat = None, None, None
         if self.convrot and self.scaling_mode == "row" and convrot_applied:
-            from ..utils.tensor_utils import (
-                prepare_calibration_data,
-            )
+            from ..utils.tensor_utils import prepare_calibration_data
 
             X_rot, Y_ref, H_mat = prepare_calibration_data(
-                W_float32, calibration_data, True, layer_group_size, self.device, COMPUTE_DTYPE,
-                calib_scale=self.calib_scale
+                W_float32, calibration_data, True, layer_group_size, self.device, COMPUTE_DTYPE, calib_scale=self.calib_scale
             )
             verbose("    - Executed Phase 2: Calibration Data Management (Captured X, rotated X, computed reference Y)")
 
         # Initial quantization
         # We need to manually handle tensor-wise vs row-wise if auto-quantizing
         if self.scaling_mode == "tensor":
-            # Global scale
-            w_max = W_float32.abs().max()
-            dequant_scale = w_max.clamp_min(1e-12) / 127.0
-            # Pass the pre-computed scale to quantize
-            qdata, layout_params = TensorWiseINT8Layout.quantize(W_float32, scale=dequant_scale, is_weight=True)
-            scale = dequant_scale
+            if use_chunking:
+                verbose(
+                    f"    - Processing INT8 tensorwise quantization in row chunks of {chunk_rows}/{M} (budget={self.chunk_budget})..."
+                )
+                w_max = torch.zeros((), dtype=W_float32.dtype, device=W_float32.device)
+                for r0 in range(0, M, chunk_rows):
+                    r1 = min(r0 + chunk_rows, M)
+                    w_max = torch.maximum(w_max, W_float32[r0:r1].abs().max())
+                dequant_scale = w_max.clamp_min(1e-12) / 127.0
+                qdata = torch.empty((M, N), dtype=torch.int8, device=self.device)
+                for r0 in range(0, M, chunk_rows):
+                    r1 = min(r0 + chunk_rows, M)
+                    qc, _ = TensorWiseINT8Layout.quantize(W_float32[r0:r1], scale=dequant_scale, is_weight=True)
+                    qdata[r0:r1] = qc
+                    del qc
+                if self.device == "cuda" and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                scale = dequant_scale
+            else:
+                # Global scale
+                w_max = W_float32.abs().max()
+                dequant_scale = w_max.clamp_min(1e-12) / 127.0
+                # Pass the pre-computed scale to quantize
+                qdata, layout_params = TensorWiseINT8Layout.quantize(W_float32, scale=dequant_scale, is_weight=True)
+                scale = dequant_scale
         else:
             # Row-wise (default for TensorWiseINT8Layout if is_weight=True)
-            if target_convrot_applied and self.no_learned_rounding:
-                qdata, scale = _quantize_convrot_int8_rowwise(W_float32)
+            if use_chunking:
+                verbose(
+                    f"    - Processing INT8 rowwise quantization in row chunks of {chunk_rows}/{M} (budget={self.chunk_budget})..."
+                )
+                qdata = torch.empty((M, N), dtype=torch.int8, device=self.device)
+                scale = None
+                for r0 in range(0, M, chunk_rows):
+                    r1 = min(r0 + chunk_rows, M)
+                    if target_convrot_applied and self.no_learned_rounding:
+                        qc, sc = _quantize_convrot_int8_rowwise(W_float32[r0:r1])
+                    else:
+                        qc, lp = TensorWiseINT8Layout.quantize(W_float32[r0:r1], is_weight=True)
+                        sc = lp["scale"]
+                        del lp
+                    if scale is None:
+                        scale = torch.empty((M, *sc.shape[1:]), dtype=sc.dtype, device=self.device)
+                    qdata[r0:r1] = qc
+                    scale[r0:r1] = sc
+                    del qc, sc
+                if self.device == "cuda" and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
             else:
-                qdata, layout_params = TensorWiseINT8Layout.quantize(W_float32, is_weight=True)
-                scale = layout_params["scale"]
+                if target_convrot_applied and self.no_learned_rounding:
+                    qdata, scale = _quantize_convrot_int8_rowwise(W_float32)
+                else:
+                    qdata, layout_params = TensorWiseINT8Layout.quantize(W_float32, is_weight=True)
+                    scale = layout_params["scale"]
 
         # Optional: Apply learned rounding optimization for INT8
         if not self.no_learned_rounding and self.num_iter > 0:
@@ -985,13 +1063,30 @@ class LearnedRoundingConverter(BaseLearnedConverter):
                 qdata, scale = self._optimize_int8_learned_rounding(W_float32, qdata, scale, scaling_mode="row")
 
         # Dequantize for bias correction
-        dequantized_weight = TensorWiseINT8Layout.dequantize(qdata, scale, orig_dtype=COMPUTE_DTYPE)
+        if use_chunking:
+            dequantized_weight = torch.empty((M, N), dtype=COMPUTE_DTYPE, device=self.device)
+            for r0 in range(0, M, chunk_rows):
+                r1 = min(r0 + chunk_rows, M)
+                s_chunk = scale if self.scaling_mode == "tensor" else scale[r0:r1]
+                dequantized_weight[r0:r1] = TensorWiseINT8Layout.dequantize(qdata[r0:r1], s_chunk, orig_dtype=COMPUTE_DTYPE)
+            if self.device == "cuda" and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        else:
+            dequantized_weight = TensorWiseINT8Layout.dequantize(qdata, scale, orig_dtype=COMPUTE_DTYPE)
 
         # Phase 4: Residual Bias Calibration
         if self.has_bias and self.convrot and self.scaling_mode == "row" and X_rot is not None and Y_ref is not None:
             with torch.no_grad():
-                Y_quant = X_rot @ dequantized_weight.T
-                bias_adj = (Y_ref - Y_quant).mean(dim=0)
+                if use_chunking:
+                    bias_adj = torch.empty((M, ), dtype=Y_ref.dtype, device=self.device)
+                    for r0 in range(0, M, chunk_rows):
+                        r1 = min(r0 + chunk_rows, M)
+                        y_q_chunk = X_rot @ dequantized_weight[r0:r1].T
+                        bias_adj[r0:r1] = (Y_ref[:, r0:r1] - y_q_chunk).mean(dim=0)
+                        del y_q_chunk
+                else:
+                    Y_quant = X_rot @ dequantized_weight.T
+                    bias_adj = (Y_ref - Y_quant).mean(dim=0)
                 self._current_extra_tensors["bias_correction"] = bias_adj.cpu()
                 verbose(
                     f"    - Phase 4: Residual Bias Calibration (Computed mean delta of output activations, bias correction norm: {bias_adj.norm().item():.6f})"
@@ -1132,9 +1227,7 @@ class LearnedRoundingConverter(BaseLearnedConverter):
         elif self.optimizer_choice == "radam":
             optimizer = RAdam([V], lr=curr_lr)
         elif self.optimizer_choice == "prodigy":
-            from prodigyplus.prodigy_plus_schedulefree import (
-                ProdigyPlusScheduleFree,
-            )
+            from prodigyplus.prodigy_plus_schedulefree import ProdigyPlusScheduleFree
 
             optimizer = ProdigyPlusScheduleFree([V], lr=curr_lr, use_schedulefree=False, use_speed=self.use_speed)
         else:
@@ -1256,7 +1349,9 @@ class LearnedRoundingConverter(BaseLearnedConverter):
             if converged_ratio >= target_converged_ratio and len(loss_history) == window_size:
                 loss_span = max(loss_history) - min(loss_history)
                 if loss_span < loss_span_threshold:
-                    verbose(f"\n      - Discretization early stop: {converged_ratio*100:.2f}% parameters converged. Loss span: {loss_span:.2e} (< {loss_span_threshold:.2e}). Stopping.")
+                    verbose(
+                        f"\n      - Discretization early stop: {converged_ratio*100:.2f}% parameters converged. Loss span: {loss_span:.2e} (< {loss_span_threshold:.2e}). Stopping."
+                    )
                     break
 
             if improved:
@@ -1353,7 +1448,9 @@ class LearnedRoundingConverter(BaseLearnedConverter):
             final_qdata = (W_floor + final_round_up).clamp(-INT8_SYMMETRIC_MAX,
                                                            INT8_SYMMETRIC_MAX).round().to(TARGET_INT8_DTYPE)
 
-            verbose(f"    - Discretization audit: {best_converged_ratio * 100:.2f}% of parameters converged to strict boundaries.")
+            verbose(
+                f"    - Discretization audit: {best_converged_ratio * 100:.2f}% of parameters converged to strict boundaries."
+            )
 
         self._cleanup_tensors(U_k, Vh_k, V)
         U_k = None
@@ -1669,9 +1766,7 @@ class LearnedRoundingConverter(BaseLearnedConverter):
         scaling_mode: str = "block"
     ) -> torch.Tensor:
         """INT8 optimization using ProdigyPlusScheduleFree optimizer."""
-        from prodigyplus.prodigy_plus_schedulefree import (
-            ProdigyPlusScheduleFree,
-        )
+        from prodigyplus.prodigy_plus_schedulefree import ProdigyPlusScheduleFree
 
         M, N = W_float32.shape
         block_size = self.block_size
