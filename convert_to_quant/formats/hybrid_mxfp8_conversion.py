@@ -12,14 +12,16 @@ tensorwise scale for standard FP8 matmul.
 
 import json
 import os
-from typing import Any, Dict, Optional
+from typing import Optional
 
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+from ..constants import detect_minimax_h3_variant
+from ..utils.comfy_quant import extract_comfy_quant_dicts
 from ..utils.float_utils import e8m0_to_f32
-from ..utils.logging import error, info, verbose, warning
+from ..utils.logging import info, verbose, warning
 from ..utils.tensor_utils import dict_to_tensor, tensor_to_dict
 
 
@@ -86,6 +88,14 @@ def convert_to_hybrid_mxfp8(input_file: str, output_file: str, tensor_scales_pat
                     tensor_scales[base] = f.get_tensor(k)
         info(f"Loaded {len(tensor_scales)} scales from external model")
 
+    tensor_shapes = {k: tuple(t.shape) for k, t in tensors.items()}
+    comfy_quant_dicts = extract_comfy_quant_dicts(tensors) if any(k.endswith(".comfy_quant") for k in tensors) else None
+    minimax_variant = detect_minimax_h3_variant(
+        tensors.keys(),
+        tensor_shapes=tensor_shapes,
+        comfy_quant_dicts=comfy_quant_dicts,
+    )
+
     # Process tensors
     output_tensors = {}
     converted_count = 0
@@ -101,6 +111,12 @@ def convert_to_hybrid_mxfp8(input_file: str, output_file: str, tensor_scales_pat
         # Look for .comfy_quant tensors to identify quantized layers
         if key.endswith(".comfy_quant"):
             base_key = key[:-12]
+
+            if minimax_variant == "folded" and "adaln_proj" in base_key and "final_layer" not in base_key:
+                weight_tensor = tensors.get(f"{base_key}.weight")
+                if weight_tensor is not None and weight_tensor.ndim == 2 and weight_tensor.shape[1] <= 8:
+                    verbose(f"Skipping MiniMax-H3 folded rank-8 layer {base_key}")
+                    continue
 
             try:
                 config = tensor_to_dict(tensors[key])

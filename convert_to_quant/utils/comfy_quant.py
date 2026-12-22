@@ -7,6 +7,7 @@ Handles .comfy_quant tensor creation, parsing, editing, and performance heuristi
 import json
 import os
 import re
+from collections.abc import Mapping
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
@@ -14,21 +15,58 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from ..constants import NORMALIZE_SCALES_ENABLED
-from .logging import error, info, minimal, verbose, warning
+from .logging import error, info, verbose, warning
 from .tensor_utils import dict_to_tensor, normalize_tensorwise_scales, tensor_to_dict
 
-# Block-based formats that require group_size
+# Block-based formats that require group_size in create_comfy_quant_tensor().
+# Note: "mxfp8" (32) and "nvfp4" (16) use ComfyUI quant_ops.py fixed block sizes /
+# optional block_size (while standalone mxfp8_conversion.py / nvfp4_conversion.py
+# emit "group_size" + "orig_shape" directly and fp8_conversion.py meta_entry records "group_size").
 BLOCK_BASED_FORMATS = ("int8_blockwise", "float8_e4m3fn_blockwise", "w6a8_int8", "asym_w4a8_int8")
 
 
-def create_comfy_quant_tensor(format_type: str, block_size: Optional[int] = None, full_precision_matrix_mult: Optional[bool] = None, convrot: Optional[bool] = None, convrot_groupsize: Optional[int] = None, per_row: Optional[bool] = None, orig_dtype: Optional[str] = None) -> torch.Tensor:
+def extract_comfy_quant_dicts(source: Any) -> Dict[str, dict]:
+    """
+    Extract parsed .comfy_quant metadata dicts keyed by layer base name.
+
+    Accepts a dict/Mapping[str, torch.Tensor], UnifiedSafetensorsLoader/MemoryEfficientSafeOpen,
+    or safetensors.safe_open handle (anything supporting .keys() and either mapping lookup or get_tensor()).
+    """
+    result: Dict[str, dict] = {}
+    if source is None:
+        return result
+
+    use_mapping = isinstance(source, Mapping) or not hasattr(source, "get_tensor")
+    for key in source.keys():
+        if not key.endswith(".comfy_quant"):
+            continue
+        base_name = key[:-len(".comfy_quant")]
+        try:
+            tensor = source[key] if use_mapping else source.get_tensor(key)
+            parsed = tensor_to_dict(tensor)
+            if isinstance(parsed, dict):
+                result[base_name] = parsed
+        except Exception:
+            continue
+
+    return result
+
+
+def create_comfy_quant_tensor(
+    format_type: str, block_size: Optional[int] = None, full_precision_matrix_mult: Optional[bool] = None,
+    convrot: Optional[bool] = None, convrot_groupsize: Optional[int] = None, per_row: Optional[bool] = None,
+    orig_dtype: Optional[str] = None
+) -> torch.Tensor:
     """
     Create a .comfy_quant layer configuration tensor for ComfyUI.
 
     Args:
         format_type: One of "float8_e4m3fn", "float8_e4m3fn_rowwise", "float8_e4m3fn_blockwise",
                      "int8_tensorwise", "int8_blockwise", "convrot_w4a4", or "w6a8_int8"
-        block_size: Block/group size for quantization (for block-based formats)
+                     (note: "mxfp8" (32) and "nvfp4" (16) use ComfyUI quant_ops.py fixed block sizes /
+                     optional block_size, while standalone mxfp8_conversion.py / nvfp4_conversion.py
+                     emit "group_size" + "orig_shape" directly and fp8_conversion.py meta_entry records "group_size")
+        block_size: Block/group size for quantization (for block-based formats in BLOCK_BASED_FORMATS)
         full_precision_matrix_mult: If True, adds "full_precision_matrix_mult": True.
                                     If False or None, this key is omitted.
         convrot: If True, adds "convrot": True.
@@ -145,7 +183,10 @@ def parse_add_keys_string(add_keys_str: str) -> Dict[str, Any]:
     return result
 
 
-def edit_comfy_quant(input_file: str, output_file: str, remove_keys: Optional[List[str]] = None, add_keys_str: Optional[str] = None, layer_filter: Optional[str] = None, save_quant_metadata: bool = True):
+def edit_comfy_quant(
+    input_file: str, output_file: str, remove_keys: Optional[List[str]] = None, add_keys_str: Optional[str] = None,
+    layer_filter: Optional[str] = None, save_quant_metadata: bool = True
+):
     """
     Edit comfy_quant layer configurations and _quantization_metadata in a model.
 

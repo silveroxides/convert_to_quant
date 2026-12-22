@@ -4,23 +4,24 @@ INT8 conversion utilities for convert_to_quant.
 Converts legacy INT8 quantized models to comfy_quant format.
 """
 
-import gc
-import json
 import os
-from typing import Any, Dict, Optional
+from typing import Dict
 
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 from tqdm import tqdm
 
-from ..constants import NORMALIZE_SCALES_ENABLED, SCALE_DTYPE, TARGET_INT8_DTYPE
-from ..utils.comfy_quant import create_comfy_quant_tensor, fix_comfy_quant_params_structure
-from ..utils.logging import debug, error, info, log_debug, minimal, verbose, warning
+from ..constants import NORMALIZE_SCALES_ENABLED, detect_minimax_h3_variant
+from ..utils.comfy_quant import create_comfy_quant_tensor, extract_comfy_quant_dicts, fix_comfy_quant_params_structure
+from ..utils.logging import error, info, minimal, verbose, warning
 from ..utils.tensor_utils import normalize_tensorwise_scales, tensor_to_dict
 
 
-def convert_int8_to_comfy_quant(input_file: str, output_file: str, block_size: int = 128, include_input_scale: bool = False, save_quant_metadata: bool = True):
+def convert_int8_to_comfy_quant(
+    input_file: str, output_file: str, block_size: int = 128, include_input_scale: bool = False,
+    save_quant_metadata: bool = True
+):
     """
     Convert legacy INT8 quantized models to comfy_quant format.
 
@@ -66,40 +67,51 @@ def convert_int8_to_comfy_quant(input_file: str, output_file: str, block_size: i
 
         # Parse layer and suffix
         if key.endswith(".weight"):
-            base = key[: -len(".weight")]
+            base = key[:-len(".weight")]
             if base not in layer_info:
                 layer_info[base] = {}
             layer_info[base]["weight"] = tensor
         elif key.endswith(".scale_weight"):
-            base = key[: -len(".scale_weight")]
+            base = key[:-len(".scale_weight")]
             if base not in layer_info:
                 layer_info[base] = {}
             layer_info[base]["scale_weight"] = tensor
         elif key.endswith(".scale_input"):
-            base = key[: -len(".scale_input")]
+            base = key[:-len(".scale_input")]
             if base not in layer_info:
                 layer_info[base] = {}
             layer_info[base]["scale_input"] = tensor
         elif key.endswith(".weight_scale"):
             # Already in new format - might be partial conversion
-            base = key[: -len(".weight_scale")]
+            base = key[:-len(".weight_scale")]
             if base not in layer_info:
                 layer_info[base] = {}
             layer_info[base]["weight_scale"] = tensor
         elif key.endswith(".input_scale"):
-            base = key[: -len(".input_scale")]
+            base = key[:-len(".input_scale")]
             if base not in layer_info:
                 layer_info[base] = {}
             layer_info[base]["input_scale"] = tensor
         else:
             other_tensors[key] = tensor
 
+    tensor_shapes = {k: tuple(t.shape) for k, t in tensors.items()}
+    comfy_quant_dicts = extract_comfy_quant_dicts(tensors) if any(k.endswith(".comfy_quant") for k in tensors) else None
+    minimax_variant = detect_minimax_h3_variant(
+        tensors.keys(),
+        tensor_shapes=tensor_shapes,
+        comfy_quant_dicts=comfy_quant_dicts,
+    )
+
     # Process layers
     output_tensors: Dict[str, torch.Tensor] = {}
     int8_layers = []
     hp_layers = []
     already_converted = []
+    folded_adaln_bases = set()
     detected_formats = {}  # Track format detection counts
+    detected_format = "int8_blockwise"
+    detected_block_size = block_size
 
     for base_name, layer_data in tqdm(layer_info.items(), desc="Processing layers"):
         weight = layer_data.get("weight")
@@ -117,8 +129,15 @@ def convert_int8_to_comfy_quant(input_file: str, output_file: str, block_size: i
                 output_tensors[f"{base_name}.weight_scale"] = weight_scale
             continue
 
-        # Detect if this is an INT8 layer by weight dtype
-        is_int8 = weight.dtype == torch.int8
+        is_folded_adaln = (
+            minimax_variant == "folded" and "adaln_proj" in base_name and "final_layer" not in base_name and weight.ndim == 2
+            and weight.shape[1] <= 8
+        )
+        if is_folded_adaln:
+            folded_adaln_bases.add(base_name)
+
+        # Detect if this is an INT8 layer by weight dtype (bypassing folded MiniMax-H3 rank-8 adaln_proj)
+        is_int8 = weight.dtype == torch.int8 and not is_folded_adaln
 
         # Check if already has new format keys (already converted)
         has_new_format = weight_scale is not None
@@ -190,7 +209,9 @@ def convert_int8_to_comfy_quant(input_file: str, output_file: str, block_size: i
 
                 if needs_update:
                     detected_formats[detected_format] = detected_formats.get(detected_format, 0) + 1
-                    comfy_quant_tensor = create_comfy_quant_tensor(detected_format, block_size=detected_block_size, full_precision_matrix_mult=None)
+                    comfy_quant_tensor = create_comfy_quant_tensor(
+                        detected_format, block_size=detected_block_size, full_precision_matrix_mult=None
+                    )
                     output_tensors[f"{base_name}.comfy_quant"] = comfy_quant_tensor
 
                     # Ensure corresponding metadata entry is updated
@@ -256,7 +277,9 @@ def convert_int8_to_comfy_quant(input_file: str, output_file: str, block_size: i
 
                 # Create .comfy_quant metadata
                 detected_formats[detected_format] = detected_formats.get(detected_format, 0) + 1
-                comfy_quant_tensor = create_comfy_quant_tensor(detected_format, block_size=detected_block_size, full_precision_matrix_mult=None)
+                comfy_quant_tensor = create_comfy_quant_tensor(
+                    detected_format, block_size=detected_block_size, full_precision_matrix_mult=None
+                )
                 output_tensors[f"{base_name}.comfy_quant"] = comfy_quant_tensor
 
                 # Collect metadata if enabled
@@ -276,11 +299,19 @@ def convert_int8_to_comfy_quant(input_file: str, output_file: str, block_size: i
                 verbose(f"  Removing dummy scale_weight from high-precision layer: {base_name}")
             if scale_input is not None:
                 verbose(f"  Removing dummy scale_input from high-precision layer: {base_name}")
+            if weight_scale is not None:
+                verbose(f"  Removing dummy weight_scale from high-precision layer: {base_name}")
+            if input_scale is not None:
+                verbose(f"  Removing dummy input_scale from high-precision layer: {base_name}")
 
     # Add other tensors (bias, norms, etc.) - also fix any incorrect comfy_quant structures
     fixed_comfy_quant_count = 0
     for key, tensor in other_tensors.items():
         if key.endswith(".comfy_quant"):
+            base_name = key[:-len(".comfy_quant")]
+            if base_name in folded_adaln_bases:
+                verbose(f"  Skipping .comfy_quant for folded MiniMax-H3 rank-8 layer: {base_name}")
+                continue
             fixed_tensor, was_fixed = fix_comfy_quant_params_structure(tensor)
             if was_fixed:
                 fixed_comfy_quant_count += 1

@@ -18,16 +18,23 @@ All tests run on CPU with simple=True to avoid GPU and keep runtimes short.
 Real .safetensors files are written to CWD and cleaned up in tearDown.
 """
 
+import json
 import os
+import tempfile
+import types
 import unittest
 
 import torch
+from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
 from convert_to_quant.cli.main import extract_filter_flags, get_parser
+from convert_to_quant.constants import MODEL_FILTERS, detect_minimax_h3_variant, key_matches_model_filters, resolve_model_filter_patterns, resolve_model_filter_regexes
 from convert_to_quant.formats.fp8_conversion import convert_to_fp8_scaled
 from convert_to_quant.formats.mxfp8_conversion import convert_to_mxfp8
 from convert_to_quant.formats.nvfp4_conversion import convert_to_nvfp4
+from convert_to_quant.utils.comfy_quant import extract_comfy_quant_dicts
+from convert_to_quant.utils.tensor_utils import dict_to_tensor, tensor_to_dict
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -42,8 +49,8 @@ def _has_quant_artifacts(tensors: dict, base: str) -> bool:
 
 
 def _is_quantized(tensors: dict, base: str) -> bool:
-    """Return True if weight_scale (comfy path) or scale_weight (legacy) exists."""
-    return f"{base}.weight_scale" in tensors or f"{base}.scale_weight" in tensors
+    """Return True if weight_scale (comfy path), scale_weight (legacy), or weight_s_rel (w6a8) exists."""
+    return (f"{base}.weight_scale" in tensors or f"{base}.scale_weight" in tensors or f"{base}.weight_s_rel" in tensors)
 
 
 def _has_comfy_quant(tensors: dict, base: str) -> bool:
@@ -629,6 +636,536 @@ class TestFilterFlags(unittest.TestCase):
             orig = model[key]
             self.assertEqual(out[key].shape, orig.shape)
             self.assertEqual(out[key].dtype, orig.dtype)
+
+
+# ---------------------------------------------------------------------------
+# MiniMax-H3 variant detection, metadata extraction, & new filter registry
+# ---------------------------------------------------------------------------
+
+
+class TestMiniMaxH3VariantAndMetadata(unittest.TestCase):
+
+    def test_detect_minimax_h3_variant_cases(self):
+        full_cq = {"blocks.0.adaln_proj.linear": {"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 64}}
+        cases = [
+            (
+                "full_dit_with_time_embedder_shape_and_cq",
+                ["time_embedder.proj_in.weight", "blocks.0.adaln_proj.linear.weight"],
+                {
+                    "time_embedder.proj_in.weight": (64, 2688),
+                    "blocks.0.adaln_proj.linear.weight": (96768, 2688)
+                },
+                full_cq,
+                "full",
+            ),
+            (
+                "full_dit_comfy_quant_only",
+                ["blocks.0.attn.qkv.weight"],
+                None,
+                full_cq,
+                "full",
+            ),
+            (
+                "full_dit_time_embedder_only",
+                ["time_embedder.proj_in.weight"],
+                None,
+                None,
+                "full",
+            ),
+            (
+                "full_dit_shape_only",
+                ["blocks.0.adaln_proj.linear.weight"],
+                {
+                    "blocks.0.adaln_proj.linear.weight": (96768, 2688)
+                },
+                None,
+                "full",
+            ),
+            (
+                "folded_dit_adaln_t_table_and_rank8",
+                ["adaln_t_table", "blocks.0.adaln_proj.linear.weight"],
+                {
+                    "adaln_t_table": (8, 8),
+                    "blocks.0.adaln_proj.linear.weight": (96768, 8)
+                },
+                None,
+                "folded",
+            ),
+            (
+                "folded_dit_precedence_over_malformed_comfy_quant",
+                ["adaln_t_table", "blocks.0.adaln_proj.linear.weight"],
+                {
+                    "adaln_t_table": (8, 8),
+                    "blocks.0.adaln_proj.linear.weight": (96768, 8)
+                },
+                full_cq,
+                "folded",
+            ),
+            (
+                "folded_controlnet_rank8_without_adaln_t_table",
+                ["control_blocks.0.adaln_proj.linear.weight", "control_proj_in.weight"],
+                {
+                    "control_blocks.0.adaln_proj.linear.weight": (96768, 8),
+                    "control_proj_in.weight": (64, 64)
+                },
+                None,
+                "folded",
+            ),
+            (
+                "final_layer_adaln_proj_ignored",
+                ["final_layer.adaln_proj.linear.weight"],
+                {
+                    "final_layer.adaln_proj.linear.weight": (64, 8)
+                },
+                None,
+                "unknown",
+            ),
+            (
+                "unknown_fallback",
+                ["blocks.0.attn.qkv.weight"],
+                {
+                    "blocks.0.attn.qkv.weight": (64, 64)
+                },
+                None,
+                "unknown",
+            ),
+        ]
+        for label, keys, shapes, cq, expected in cases:
+            with self.subTest(case=label):
+                actual = detect_minimax_h3_variant(keys, tensor_shapes=shapes, comfy_quant_dicts=cq)
+                self.assertEqual(actual, expected)
+
+    def test_extract_comfy_quant_dicts_mapping_and_loader(self):
+        valid_meta = {"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 64}
+        tensors = {
+            "blocks.0.adaln_proj.linear.weight": torch.zeros(4, 4),
+            "blocks.0.adaln_proj.linear.comfy_quant": dict_to_tensor(valid_meta),
+            "bad.layer.comfy_quant": torch.tensor(list(b"not-valid-json"), dtype=torch.uint8),
+            "nondict.layer.comfy_quant": torch.tensor(list(b"[1, 2, 3]"), dtype=torch.uint8),
+        }
+        from_dict = extract_comfy_quant_dicts(tensors)
+        self.assertEqual(from_dict, {"blocks.0.adaln_proj.linear": valid_meta})
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "cq_test.safetensors")
+            save_file(tensors, path)
+            with safe_open(path, framework="pt", device="cpu") as f:
+                from_loader = extract_comfy_quant_dicts(f)
+            self.assertEqual(from_loader, {"blocks.0.adaln_proj.linear": valid_meta})
+
+
+class TestModelFiltersRegistryAndRegex(unittest.TestCase):
+
+    NEW_FILTERS = (
+        "moss_image",
+        "fibo2",
+        "pan2",
+        "pixeldit",
+        "seedvr2",
+        "direct3d",
+        "trellis2",
+        "mage_flow",
+        "ming_image",
+        "minimax_music3",
+        "hidream_o1",
+        "umt5",
+        "wevisone_vl",
+    )
+
+    def test_new_and_updated_model_filters_present_and_clean(self):
+        for name in self.NEW_FILTERS:
+            with self.subTest(filter_name=name):
+                self.assertIn(name, MODEL_FILTERS)
+                args = get_parser().parse_args(["-i", "model.safetensors", f"--{name}"])
+                self.assertTrue(getattr(args, name))
+
+        # Dead preserve_dtype key must be absent everywhere
+        for name, cfg in MODEL_FILTERS.items():
+            self.assertNotIn("preserve_dtype", cfg, f"Dead preserve_dtype still present on {name}")
+
+        # Updated existing filters
+        wan_patterns = set(MODEL_FILTERS["wan"]["highprec"])
+        for expected in (
+            "music_encoder",
+            "music_injector",
+            "music_projection",
+            "audio_injector",
+            "motion_encoder",
+            "head_global.head",
+            "img_emb_refimage.proj",
+            "face_encoder.out_proj",
+            "face_adapter",
+            "video_model.time_projection",
+        ):
+            self.assertIn(expected, wan_patterns)
+
+        self.assertIn("modulation.1.", MODEL_FILTERS["qwen"]["highprec"])
+
+        gemma4_patterns = set(MODEL_FILTERS["gemma4"]["exclude"])
+        for expected in (
+            "audio",
+            "per_layer_input_gate",
+            "per_layer_projection",
+            "per_layer_model_projection",
+            "audio_projector",
+            "embedding_projection",
+            "patch_dense",
+            "patch_embedder.input_proj",
+            "subsample_conv_projection",
+            "audio_model.output_proj",
+            "vision",
+            "multi_modal_projector",
+        ):
+            self.assertIn(expected, gemma4_patterns)
+
+        # TEXT_MODEL_ALIASES must not expand to gemma4 or wevisone_vl
+        for flag_name in ("gemma4", "wevisone_vl"):
+            ns = types.SimpleNamespace(**{k: (k == flag_name) for k in MODEL_FILTERS})
+            flags = extract_filter_flags(ns)
+            self.assertTrue(flags.get(flag_name))
+            self.assertNotIn("generic_text", flags)
+
+    def test_resolve_patterns_and_regexes_for_new_filters(self):
+        sample_matches = [
+            ("moss_image", "video_embedder.proj.weight", "blocks.0.attn.weight"),
+            ("fibo2", "blocks.0.adaLN_modulation.1.weight", "blocks.0.attn.weight"),
+            ("pan2", "blocks.0.norm1.linear.weight", "blocks.0.attn.weight"),
+            ("pixeldit", "net.pixel_blocks.0.mlp.fc1.weight", "net.pixel_blocks.0.attn.qkv.weight"),
+            ("pixeldit", "core.pixel_blocks.0.mlp.fc2.weight", "net.patch_blocks.0.mlp.fc1.weight"),
+            ("seedvr2", "vid_in.proj.weight", "blocks.0.attn.weight"),
+            ("direct3d", "decoder.res_blocks.0.conv.weight", "encoder.blocks.0.attn.weight"),
+            ("trellis2", "blocks.0.adaLN_modulation.weight", "blocks.0.attn.weight"),
+            ("mage_flow", "time_text_embed.timestep_embedder.linear_1.weight", "blocks.0.attn.weight"),
+            ("ming_image", "cap_embedder.1.weight", "blocks.0.attn.weight"),
+            ("minimax_music3", "to_timestep_embed.linear.weight", "blocks.0.attn.weight"),
+            ("hidream_o1", "visual.patch_embed.proj.weight", "blocks.0.attn.weight"),
+            ("umt5", "encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight", "encoder.block.0.ffn.wi.weight"),
+            ("wevisone_vl", "visual.blocks.0.attn.weight", "model.language_model.layers.31.attn.weight"),
+        ]
+        for filter_name, should_skip, should_quantize in sample_matches:
+            with self.subTest(filter_name=filter_name, key=should_skip):
+                flags = {filter_name: True}
+                resolved = resolve_model_filter_patterns(flags, tensor_keys=(should_skip, should_quantize))
+                regexes = resolve_model_filter_regexes(flags)
+                self.assertEqual(key_matches_model_filters(should_skip, resolved, regexes), filter_name)
+                self.assertIsNone(key_matches_model_filters(should_quantize, resolved, regexes))
+
+
+class TestNewFilterAndMiniMaxH3Conversions(unittest.TestCase):
+
+    def _run_converter(self, tmpdir, name, input_tensors, runner):
+        in_path = os.path.join(tmpdir, f"{name}_in.safetensors")
+        out_path = os.path.join(tmpdir, f"{name}_out.safetensors")
+        save_file(input_tensors, in_path)
+        runner(in_path, out_path)
+        return load_file(out_path), out_path
+
+    def _build_minimaxh3_folded_model(self) -> dict:
+        return {
+            "adaln_t_table": torch.randn(8, 8, dtype=torch.float32),
+            "blocks.0.adaln_proj.linear.weight": torch.randn(64, 8, dtype=torch.float16),
+            "control_blocks.0.adaln_proj.linear.weight": torch.randn(64, 8, dtype=torch.float32),
+            "control_proj_in.weight": torch.randn(64, 256, dtype=torch.float32),
+            "before_proj.weight": torch.randn(64, 256, dtype=torch.float32),
+            "after_proj.weight": torch.randn(64, 256, dtype=torch.float32),
+            "blocks.0.attn.qkv.weight": torch.randn(64, 256, dtype=torch.float32),
+        }
+
+    def _build_minimaxh3_full_model(self) -> dict:
+        return {
+            "time_embedder.proj_in.weight": torch.randn(64, 256, dtype=torch.float32),
+            "blocks.0.adaln_proj.linear.weight": torch.randn(64, 256, dtype=torch.float32),
+            "blocks.0.attn.qkv.weight": torch.randn(64, 256, dtype=torch.float32),
+        }
+
+    def test_minimaxh3_folded_vs_full_across_all_converters(self):
+        from convert_to_quant.formats.int4_conversion import convert_to_int4
+        from convert_to_quant.formats.w6a8_conversion import convert_to_w6a8
+
+        folded_model = self._build_minimaxh3_folded_model()
+        full_model = self._build_minimaxh3_full_model()
+        flags = {"minimaxh3": True}
+
+        runners = [
+            ("fp8", lambda i, o: convert_to_fp8_scaled(i, o, filter_flags=flags, **_FP8_KWARGS)),
+            (
+                "fp8_fallback",
+                lambda i, o: convert_to_fp8_scaled(i, o, filter_flags=flags, fallback="fp8", **_FP8_KWARGS),
+            ),
+            (
+                "int8",
+                lambda i, o:
+                convert_to_fp8_scaled(i, o, filter_flags=flags, **{
+                    **_FP8_KWARGS, "int8": True,
+                    "scaling_mode": "row"
+                }),
+            ),
+            ("nvfp4", lambda i, o: convert_to_nvfp4(i, o, filter_flags=flags, **_NVFP4_KWARGS)),
+            ("mxfp8", lambda i, o: convert_to_mxfp8(i, o, filter_flags=flags, **_MXFP8_KWARGS)),
+            (
+                "int4",
+                lambda i, o: convert_to_int4(
+                    i,
+                    o,
+                    filter_flags=flags,
+                    simple=True,
+                    convrot=True,
+                    convrot_group_size=64,
+                    calib_samples=4,
+                    seed=0,
+                    device="cpu",
+                    comfy_quant=True,
+                    save_quant_metadata=False,
+                ),
+            ),
+            (
+                "w6a8",
+                lambda i, o: convert_to_w6a8(
+                    i,
+                    o,
+                    filter_flags=flags,
+                    simple=True,
+                    convrot=True,
+                    group_size=16,
+                    convrot_group_size=256,
+                    calib_samples=4,
+                    seed=0,
+                    device="cpu",
+                    comfy_quant=True,
+                    save_quant_metadata=False,
+                ),
+            ),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for label, runner in runners:
+                with self.subTest(converter=label, variant="folded"):
+                    out, _ = self._run_converter(tmpdir, f"folded_{label}", folded_model, runner)
+                    for base in ("blocks.0.adaln_proj.linear", "control_blocks.0.adaln_proj.linear"):
+                        self.assertFalse(_is_quantized(out, base), f"{label}: folded {base} must stay unquantized")
+                        self.assertFalse(_has_comfy_quant(out, base))
+                        self.assertEqual(out[f"{base}.weight"].dtype, folded_model[f"{base}.weight"].dtype)
+                    if label != "fp8_fallback":
+                        for ctrl in ("control_proj_in", "before_proj", "after_proj"):
+                            self.assertFalse(_is_quantized(out, ctrl), f"{label}: {ctrl} must stay unquantized")
+                    self.assertTrue(_is_quantized(out, "blocks.0.attn.qkv"), f"{label}: attn.qkv must be quantized")
+
+                if label == "fp8_fallback":
+                    continue
+                with self.subTest(converter=label, variant="full"):
+                    out, _ = self._run_converter(tmpdir, f"full_{label}", full_model, runner)
+                    self.assertFalse(_is_quantized(out, "time_embedder.proj_in"))
+                    self.assertTrue(
+                        _is_quantized(out, "blocks.0.adaln_proj.linear"),
+                        f"{label}: full adaln_proj.linear must be quantized",
+                    )
+                    self.assertTrue(_is_quantized(out, "blocks.0.attn.qkv"))
+
+    def test_pixeldit_regex_matching_and_dtype_preservation(self):
+        from convert_to_quant.formats.int4_conversion import convert_to_int4
+        from convert_to_quant.formats.w6a8_conversion import convert_to_w6a8
+
+        model = {
+            "net.pixel_blocks.0.mlp.fc1.weight": torch.randn(64, 256, dtype=torch.float32),
+            "core.pixel_blocks.0.mlp.fc2.weight": torch.randn(64, 256, dtype=torch.float16),
+            "net.pixel_blocks.0.attn.qkv.weight": torch.randn(64, 256, dtype=torch.float32),
+            "net.patch_blocks.0.mlp.fc1.weight": torch.randn(64, 256, dtype=torch.float32),
+        }
+        flags = {"pixeldit": True}
+        runners = [
+            ("fp8", lambda i, o: convert_to_fp8_scaled(i, o, filter_flags=flags, output_dtype="bfloat16", **_FP8_KWARGS)),
+            ("nvfp4", lambda i, o: convert_to_nvfp4(i, o, filter_flags=flags, output_dtype="bfloat16", **_NVFP4_KWARGS)),
+            ("mxfp8", lambda i, o: convert_to_mxfp8(i, o, filter_flags=flags, output_dtype="bfloat16", **_MXFP8_KWARGS)),
+            (
+                "int4",
+                lambda i, o: convert_to_int4(
+                    i,
+                    o,
+                    filter_flags=flags,
+                    simple=True,
+                    convrot=True,
+                    convrot_group_size=64,
+                    calib_samples=4,
+                    seed=0,
+                    device="cpu",
+                    comfy_quant=True,
+                    save_quant_metadata=False,
+                    output_dtype="bfloat16",
+                ),
+            ),
+            (
+                "w6a8",
+                lambda i, o: convert_to_w6a8(
+                    i,
+                    o,
+                    filter_flags=flags,
+                    simple=True,
+                    convrot=True,
+                    group_size=16,
+                    convrot_group_size=256,
+                    calib_samples=4,
+                    seed=0,
+                    device="cpu",
+                    comfy_quant=True,
+                    save_quant_metadata=False,
+                    output_dtype="bfloat16",
+                ),
+            ),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for label, runner in runners:
+                with self.subTest(converter=label):
+                    out, _ = self._run_converter(tmpdir, f"pixeldit_{label}", model, runner)
+                    for base in ("net.pixel_blocks.0.mlp.fc1", "core.pixel_blocks.0.mlp.fc2"):
+                        self.assertFalse(_is_quantized(out, base), f"{label}: {base} should be skipped")
+                        self.assertEqual(out[f"{base}.weight"].dtype, model[f"{base}.weight"].dtype)
+                    for base in ("net.pixel_blocks.0.attn.qkv", "net.patch_blocks.0.mlp.fc1"):
+                        self.assertTrue(_is_quantized(out, base), f"{label}: {base} should be quantized")
+
+    def test_int4_qwen_vlm_exclude_final_language_layer_key_ordering(self):
+        from convert_to_quant.formats.int4_conversion import convert_to_int4
+
+        model = {
+            "model.language_model.layers.0.attn.weight": torch.randn(64, 256, dtype=torch.float32),
+            "model.language_model.layers.1.attn.weight": torch.randn(64, 256, dtype=torch.float32),
+            "model.language_model.layers.2.attn.weight": torch.randn(64, 256, dtype=torch.float32),
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out, _ = self._run_converter(
+                tmpdir,
+                "int4_qwen_vlm",
+                model,
+                lambda i, o: convert_to_int4(
+                    i,
+                    o,
+                    filter_flags={"qwen_vlm": True},
+                    simple=True,
+                    convrot=True,
+                    convrot_group_size=64,
+                    calib_samples=4,
+                    seed=0,
+                    device="cpu",
+                    comfy_quant=True,
+                    save_quant_metadata=False,
+                ),
+            )
+            self.assertFalse(_is_quantized(out, "model.language_model.layers.0.attn"))
+            self.assertTrue(_is_quantized(out, "model.language_model.layers.1.attn"))
+            self.assertFalse(_is_quantized(out, "model.language_model.layers.2.attn"))
+
+    def test_migration_hybrid_and_int8_folded_minimaxh3_rank8_guard(self):
+        from convert_to_quant.formats.format_migration import convert_fp8_scaled_to_comfy_quant
+        from convert_to_quant.formats.hybrid_mxfp8_conversion import convert_to_hybrid_mxfp8
+        from convert_to_quant.formats.int8_conversion import convert_int8_to_comfy_quant
+
+        bad_cq = dict_to_tensor({"format": "float8_e4m3fn"})
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1. format_migration (legacy FP8 -> comfy_quant)
+            fp8_legacy = {
+                "scaled_fp8": torch.empty(0, dtype=torch.float8_e4m3fn),
+                "adaln_t_table": torch.randn(8, 8, dtype=torch.float32),
+                "blocks.0.adaln_proj.linear.weight": torch.zeros(64, 8, dtype=torch.float8_e4m3fn),
+                "blocks.0.adaln_proj.linear.scale_weight": torch.tensor(1.0, dtype=torch.float32),
+                "blocks.0.adaln_proj.linear.comfy_quant": bad_cq.clone(),
+                "control_blocks.0.adaln_proj.linear.weight": torch.randn(64, 8, dtype=torch.float16),
+                "control_blocks.0.adaln_proj.linear.scale_weight": torch.tensor(1.0, dtype=torch.float32),
+                "control_blocks.0.adaln_proj.linear.comfy_quant": bad_cq.clone(),
+                "blocks.0.attn.qkv.weight": torch.zeros(64, 256, dtype=torch.float8_e4m3fn),
+                "blocks.0.attn.qkv.scale_weight": torch.tensor(0.5, dtype=torch.float32),
+            }
+            out_fp8, out_fp8_path = self._run_converter(
+                tmpdir,
+                "mig_fp8",
+                fp8_legacy,
+                lambda i, o: convert_fp8_scaled_to_comfy_quant(i, o, save_quant_metadata=True),
+            )
+            self.assertEqual(out_fp8["control_blocks.0.adaln_proj.linear.weight"].dtype, torch.float16)
+            for base in ("blocks.0.adaln_proj.linear", "control_blocks.0.adaln_proj.linear"):
+                self.assertNotIn(f"{base}.weight_scale", out_fp8)
+                self.assertNotIn(f"{base}.scale_weight", out_fp8)
+                self.assertNotIn(f"{base}.comfy_quant", out_fp8)
+            self.assertIn("blocks.0.attn.qkv.weight_scale", out_fp8)
+            self.assertIn("blocks.0.attn.qkv.comfy_quant", out_fp8)
+            with safe_open(out_fp8_path, framework="pt", device="cpu") as f:
+                meta = json.loads(f.metadata()["_quantization_metadata"])
+            self.assertNotIn("blocks.0.adaln_proj.linear", meta["layers"])
+            self.assertNotIn("control_blocks.0.adaln_proj.linear", meta["layers"])
+            self.assertIn("blocks.0.attn.qkv", meta["layers"])
+
+            # 2. hybrid_mxfp8_conversion
+            mxfp8_cq = dict_to_tensor({"format": "mxfp8", "orig_dtype": "torch.bfloat16"})
+            hybrid_in = {
+                "adaln_t_table": torch.randn(8, 8, dtype=torch.float32),
+                "blocks.0.adaln_proj.linear.weight": torch.zeros(64, 8, dtype=torch.float8_e4m3fn),
+                "blocks.0.adaln_proj.linear.weight_scale": torch.ones(64, 1, dtype=torch.uint8),
+                "blocks.0.adaln_proj.linear.comfy_quant": mxfp8_cq.clone(),
+                "blocks.0.attn.qkv.weight": torch.zeros(64, 256, dtype=torch.float8_e4m3fn),
+                "blocks.0.attn.qkv.weight_scale": torch.full((64, 8), 127, dtype=torch.uint8),
+                "blocks.0.attn.qkv.comfy_quant": mxfp8_cq.clone(),
+            }
+            out_hybrid, _ = self._run_converter(
+                tmpdir,
+                "hybrid_mxfp8",
+                hybrid_in,
+                lambda i, o: convert_to_hybrid_mxfp8(i, o),
+            )
+            self.assertEqual(tensor_to_dict(out_hybrid["blocks.0.adaln_proj.linear.comfy_quant"])["format"], "mxfp8")
+            self.assertNotIn("blocks.0.adaln_proj.linear.weight_scalar", out_hybrid)
+            self.assertEqual(tensor_to_dict(out_hybrid["blocks.0.attn.qkv.comfy_quant"])["format"], "hybrid_mxfp8")
+            self.assertIn("blocks.0.attn.qkv.weight_scalar", out_hybrid)
+
+            # 3. int8_conversion (legacy INT8 -> comfy_quant)
+            int8_legacy = {
+                "adaln_t_table": torch.randn(8, 8, dtype=torch.float32),
+                "blocks.0.adaln_proj.linear.weight": torch.zeros(64, 8, dtype=torch.int8),
+                "blocks.0.adaln_proj.linear.scale_weight": torch.ones(64, dtype=torch.float32),
+                "blocks.0.adaln_proj.linear.comfy_quant": dict_to_tensor({"format": "int8_tensorwise"}),
+                "blocks.0.attn.qkv.weight": torch.zeros(64, 256, dtype=torch.int8),
+                "blocks.0.attn.qkv.scale_weight": torch.ones(64, dtype=torch.float32),
+            }
+            out_int8, out_int8_path = self._run_converter(
+                tmpdir,
+                "mig_int8",
+                int8_legacy,
+                lambda i, o: convert_int8_to_comfy_quant(i, o, save_quant_metadata=True),
+            )
+            self.assertNotIn("blocks.0.adaln_proj.linear.weight_scale", out_int8)
+            self.assertNotIn("blocks.0.adaln_proj.linear.scale_weight", out_int8)
+            self.assertNotIn("blocks.0.adaln_proj.linear.comfy_quant", out_int8)
+            self.assertIn("blocks.0.attn.qkv.weight_scale", out_int8)
+            self.assertIn("blocks.0.attn.qkv.comfy_quant", out_int8)
+            with safe_open(out_int8_path, framework="pt", device="cpu") as f:
+                int8_meta = json.loads(f.metadata()["_quantization_metadata"])
+            self.assertNotIn("blocks.0.adaln_proj.linear", int8_meta["layers"])
+            self.assertIn("blocks.0.attn.qkv", int8_meta["layers"])
+
+    def test_format_migration_folded_minimaxh3_strips_dummy_weight_scale(self):
+        from convert_to_quant.formats.format_migration import convert_fp8_scaled_to_comfy_quant
+
+        bad_cq = dict_to_tensor({"format": "float8_e4m3fn"})
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fp8_mixed = {
+                "scaled_fp8": torch.empty(0, dtype=torch.float8_e4m3fn),
+                "adaln_t_table": torch.randn(8, 8, dtype=torch.float32),
+                "blocks.0.adaln_proj.linear.weight": torch.randn(96, 8, dtype=torch.float32),
+                "blocks.0.adaln_proj.linear.weight_scale": torch.tensor([1.0], dtype=torch.float32),
+                "blocks.0.adaln_proj.linear.input_scale": torch.tensor([1.0], dtype=torch.float32),
+                "blocks.0.adaln_proj.linear.comfy_quant": bad_cq,
+                "blocks.0.attn.qkv.weight": torch.zeros(64, 256, dtype=torch.float8_e4m3fn),
+                "blocks.0.attn.qkv.scale_weight": torch.tensor(0.5, dtype=torch.float32),
+            }
+            out_fp8, _ = self._run_converter(
+                tmpdir,
+                "mig_fp8_dummy_weight_scale",
+                fp8_mixed,
+                lambda i, o: convert_fp8_scaled_to_comfy_quant(i, o, save_quant_metadata=True),
+            )
+            self.assertEqual(out_fp8["blocks.0.adaln_proj.linear.weight"].dtype, torch.float32)
+            self.assertNotIn("blocks.0.adaln_proj.linear.comfy_quant", out_fp8)
+            self.assertNotIn("blocks.0.adaln_proj.linear.weight_scale", out_fp8)
+            self.assertNotIn("blocks.0.adaln_proj.linear.input_scale", out_fp8)
+            self.assertIn("blocks.0.attn.qkv.comfy_quant", out_fp8)
 
 
 if __name__ == "__main__":

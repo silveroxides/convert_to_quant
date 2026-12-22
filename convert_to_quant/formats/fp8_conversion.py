@@ -17,11 +17,28 @@ import torch
 from safetensors.torch import save_file
 
 from ..config.layer_config import get_layer_settings
-from ..constants import COMPUTE_DTYPE, FP8_MAX, FP8_MIN, INT8_SYMMETRIC_MAX, NORMALIZE_SCALES_ENABLED, SCALE_DTYPE, T5XXL_REMOVE_KEY_NAMES, TARGET_FP8_DTYPE, TARGET_INT4_DTYPE, TARGET_INT8_DTYPE, TARGET_W6A8_DTYPE, W6A8_DEFAULT_CONVROT_GROUP_SIZE, W6A8_DEFAULT_GROUP_SIZE, resolve_model_filter_patterns
+from ..constants import (
+    COMPUTE_DTYPE,
+    FP8_MAX,
+    FP8_MIN,
+    INT8_SYMMETRIC_MAX,
+    NORMALIZE_SCALES_ENABLED,
+    SCALE_DTYPE,
+    T5XXL_REMOVE_KEY_NAMES,
+    TARGET_FP8_DTYPE,
+    TARGET_INT4_DTYPE,
+    TARGET_INT8_DTYPE,
+    TARGET_W6A8_DTYPE,
+    W6A8_DEFAULT_CONVROT_GROUP_SIZE,
+    W6A8_DEFAULT_GROUP_SIZE,
+    key_matches_model_filters,
+    resolve_model_filter_patterns,
+    resolve_model_filter_regexes,
+)
 from ..converters.learned_mxfp8 import LearnedMXFP8Converter
 from ..converters.learned_nvfp4 import LearnedNVFP4Converter
 from ..converters.learned_rounding import LearnedRoundingConverter
-from ..utils.comfy_quant import create_comfy_quant_tensor, should_skip_layer_for_performance
+from ..utils.comfy_quant import create_comfy_quant_tensor, extract_comfy_quant_dicts, should_skip_layer_for_performance
 from ..utils.logging import error, info, log_debug, minimal, verbose, warning
 from ..utils.memory_efficient_loader import MemoryEfficientSafeOpen
 from ..utils.output_dtype import cast_unquantized_weights, compile_preserve_layers, resolve_output_dtype
@@ -175,7 +192,18 @@ def convert_to_fp8_scaled(
         return
 
     all_keys = loader.keys()
-    resolved_filter_patterns = resolve_model_filter_patterns(filter_flags, all_keys)
+    tensor_shapes = {
+        k: loader.get_shape(k)
+        for k in all_keys if k.endswith(".weight") or k == "adaln_t_table" or k.endswith(".adaln_t_table")
+    }
+    comfy_quant_dicts = (extract_comfy_quant_dicts(loader) if any(k.endswith(".comfy_quant") for k in all_keys) else None)
+    resolved_filter_patterns = resolve_model_filter_patterns(
+        filter_flags,
+        all_keys,
+        tensor_shapes=tensor_shapes,
+        comfy_quant_dicts=comfy_quant_dicts,
+    )
+    resolved_filter_regexes = resolve_model_filter_regexes(filter_flags)
 
     # Read original file metadata to preserve during conversion
     original_metadata = loader.metadata()
@@ -470,10 +498,21 @@ def convert_to_fp8_scaled(
         # Check exclusion filters (only matters if not excluded, not custom matched, and not layer_config matched)
         # Uses MODEL_FILTERS registry for centralized filter definitions
         if not exclusion_reason and not use_custom and not use_layer_config:
-            for filter_name, skip_patterns in resolved_filter_patterns.items():
-                if skip_patterns and any(n in key for n in skip_patterns):
-                    exclusion_reason = f"{filter_name} skip"
-                    break
+            matched_filter = key_matches_model_filters(key, resolved_filter_patterns, resolved_filter_regexes)
+            if matched_filter is not None:
+                exclusion_reason = f"{matched_filter} skip"
+
+        # Defensive guard: MiniMax-H3 folded SVD rank-8 adaln_proj must stay unquantized
+        # (even if --fallback or custom overrides are active)
+        if filter_flags.get("minimaxh3") and "adaln_proj" in key and "final_layer" not in key:
+            shape = loader.get_shape(key)
+            if len(shape) == 2 and shape[1] <= 8:
+                info(f"({i + 1}/{total_weights}) Skipping MiniMax-H3 folded rank-8 layer: {key}")
+                original_tensor = loader.get_tensor(key)
+                new_tensors[key] = original_tensor.to(device="cpu", dtype=original_tensor.dtype)
+                loader.mark_processed(key)
+                skipped_count += 1
+                continue
 
         # Handle excluded layers: use fallback if available, otherwise skip
         if exclusion_reason and not use_custom and not use_layer_config:

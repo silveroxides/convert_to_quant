@@ -13,9 +13,9 @@ from typing import Dict, Optional
 import torch
 from safetensors.torch import save_file
 
-from ..constants import COMPUTE_DTYPE, SCALE_DTYPE, resolve_model_filter_patterns
+from ..constants import COMPUTE_DTYPE, SCALE_DTYPE, key_matches_model_filters, resolve_model_filter_patterns, resolve_model_filter_regexes
 from ..converters.int4_converter import INT4Converter
-from ..utils.comfy_quant import create_comfy_quant_tensor
+from ..utils.comfy_quant import create_comfy_quant_tensor, extract_comfy_quant_dicts
 from ..utils.logging import error, info, log_debug, minimal
 from ..utils.memory_efficient_loader import UnifiedSafetensorsLoader
 from ..utils.output_dtype import cast_unquantized_weights, compile_preserve_layers, resolve_output_dtype
@@ -66,7 +66,6 @@ def convert_to_int4(
 
     # Build exclusion filters
     filter_flags = filter_flags or {}
-    resolved_filter_patterns = resolve_model_filter_patterns(filter_flags)
     exclude_pattern = None
     if exclude_layers:
         try:
@@ -81,6 +80,18 @@ def convert_to_int4(
 
     loader = UnifiedSafetensorsLoader(input_file, low_memory=low_memory)
     all_keys = loader.keys()
+    tensor_shapes = {
+        k: loader.get_shape(k)
+        for k in all_keys if k.endswith(".weight") or k == "adaln_t_table" or k.endswith(".adaln_t_table")
+    }
+    comfy_quant_dicts = (extract_comfy_quant_dicts(loader) if any(k.endswith(".comfy_quant") for k in all_keys) else None)
+    resolved_filter_patterns = resolve_model_filter_patterns(
+        filter_flags,
+        all_keys,
+        tensor_shapes=tensor_shapes,
+        comfy_quant_dicts=comfy_quant_dicts,
+    )
+    resolved_filter_regexes = resolve_model_filter_regexes(filter_flags)
     existing_meta = loader.metadata()
 
     # Pre-generate simulated calibration data by in_features if needed
@@ -140,11 +151,10 @@ def convert_to_int4(
         # Check filter exclusions
         is_excluded = False
         exclusion_reason = ""
-        for filter_name, skip_patterns in resolved_filter_patterns.items():
-            if skip_patterns and any(p in key for p in skip_patterns):
-                is_excluded = True
-                exclusion_reason = f"{filter_name} filter"
-                break
+        matched_filter = key_matches_model_filters(key, resolved_filter_patterns, resolved_filter_regexes)
+        if matched_filter is not None:
+            is_excluded = True
+            exclusion_reason = f"{matched_filter} filter"
 
         if not is_excluded and exclude_pattern and exclude_pattern.search(key):
             is_excluded = True
@@ -160,6 +170,16 @@ def convert_to_int4(
         original_tensor = loader.get_tensor(key)
         if original_tensor.numel() == 0 or original_tensor.ndim != 2:
             new_tensors[key] = original_tensor.to(device="cpu")
+            skipped_count += 1
+            continue
+
+        if (
+            filter_flags.get("minimaxh3") and "adaln_proj" in key and "final_layer" not in key and original_tensor.ndim == 2
+            and original_tensor.shape[1] <= 8
+        ):
+            info(f"({i + 1}/{total_weights}) Skipping MiniMax-H3 folded rank-8 layer: {key}")
+            new_tensors[key] = original_tensor.to(device="cpu", dtype=original_tensor.dtype)
+            loader.mark_processed(key)
             skipped_count += 1
             continue
 

@@ -5,7 +5,8 @@ from typing import Dict, Iterable, Optional, Pattern, Union
 
 import torch
 
-from ..constants import AVOID_KEY_NAMES, resolve_model_filter_patterns
+from ..constants import AVOID_KEY_NAMES, key_matches_model_filters, resolve_model_filter_patterns, resolve_model_filter_regexes
+from .comfy_quant import extract_comfy_quant_dicts
 
 OUTPUT_DTYPES = {
     "bfloat16": torch.bfloat16,
@@ -45,13 +46,14 @@ def _is_excluded_key(
     key: str,
     exclude_pattern: Optional[Pattern[str]],
     resolved_filter_patterns: Dict[str, tuple],
+    resolved_filter_regexes: Optional[Dict[str, tuple]] = None,
 ) -> bool:
     """Return True when *key* is excluded/skipped via --exclude-layers, AVOID_KEY_NAMES, or any active filter."""
     if exclude_pattern and exclude_pattern.search(key):
         return True
     if any(pattern in key for pattern in AVOID_KEY_NAMES):
         return True
-    return any(pattern in key for patterns in resolved_filter_patterns.values() for pattern in patterns)
+    return key_matches_model_filters(key, resolved_filter_patterns, resolved_filter_regexes) is not None
 
 
 def cast_unquantized_weights(
@@ -65,7 +67,15 @@ def cast_unquantized_weights(
     target_dtype = resolve_output_dtype(output_dtype)
     quantized_keys = set(quantized_weight_keys)
     cast_count = 0
-    resolved_filter_patterns = resolve_model_filter_patterns(filter_flags or {}, tensors.keys())
+    tensor_shapes = {k: tuple(t.shape) for k, t in tensors.items()}
+    comfy_quant_dicts = extract_comfy_quant_dicts(tensors) if any(k.endswith(".comfy_quant") for k in tensors) else None
+    resolved_filter_patterns = resolve_model_filter_patterns(
+        filter_flags or {},
+        tensors.keys(),
+        tensor_shapes=tensor_shapes,
+        comfy_quant_dicts=comfy_quant_dicts,
+    )
+    resolved_filter_regexes = resolve_model_filter_regexes(filter_flags or {})
 
     for key, tensor in tensors.items():
         if not key.endswith(".weight") or key in quantized_keys or tensor.ndim != 2:
@@ -73,8 +83,8 @@ def cast_unquantized_weights(
         if tensor.dtype not in _CASTABLE_WEIGHT_DTYPES:
             continue
 
-        if (preserve_pattern
-            and preserve_pattern.search(key)) or _is_excluded_key(key, exclude_pattern, resolved_filter_patterns):
+        if (preserve_pattern and preserve_pattern.search(key)
+            ) or _is_excluded_key(key, exclude_pattern, resolved_filter_patterns, resolved_filter_regexes):
             requested_dtype = tensor.dtype
         else:
             requested_dtype = target_dtype

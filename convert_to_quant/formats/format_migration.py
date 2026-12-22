@@ -4,24 +4,26 @@ Format migration utilities for convert_to_quant.
 Converts between legacy quantization formats and comfy_quant format.
 """
 
-import gc
 import json
 import os
 import re
-from typing import Any, Dict, Optional
+from typing import Dict, Optional
 
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 from tqdm import tqdm
 
-from ..constants import COMPUTE_DTYPE, NORMALIZE_SCALES_ENABLED, SCALE_DTYPE, TARGET_FP8_DTYPE
-from ..utils.comfy_quant import create_comfy_quant_tensor, fix_comfy_quant_params_structure
-from ..utils.logging import debug, error, info, log_debug, minimal, verbose, warning
-from ..utils.tensor_utils import dict_to_tensor, normalize_tensorwise_scales
+from ..constants import NORMALIZE_SCALES_ENABLED, TARGET_FP8_DTYPE, detect_minimax_h3_variant
+from ..utils.comfy_quant import create_comfy_quant_tensor, extract_comfy_quant_dicts, fix_comfy_quant_params_structure
+from ..utils.logging import error, info, minimal, verbose, warning
+from ..utils.tensor_utils import normalize_tensorwise_scales
 
 
-def convert_fp8_scaled_to_comfy_quant(input_file: str, output_file: str, hp_filter: Optional[str] = None, full_precision_mm: bool = False, include_input_scale: bool = False, save_quant_metadata: bool = True):
+def convert_fp8_scaled_to_comfy_quant(
+    input_file: str, output_file: str, hp_filter: Optional[str] = None, full_precision_mm: bool = False,
+    include_input_scale: bool = False, save_quant_metadata: bool = True
+):
     """
     Convert legacy fp8_scaled format to comfy_quant format.
 
@@ -90,27 +92,36 @@ def convert_fp8_scaled_to_comfy_quant(input_file: str, output_file: str, hp_filt
 
         # Parse layer and suffix
         if key.endswith(".weight"):
-            base = key[: -len(".weight")]
+            base = key[:-len(".weight")]
             if base not in layer_info:
                 layer_info[base] = {}
             layer_info[base]["weight"] = tensor
         elif key.endswith(".scale_weight"):
-            base = key[: -len(".scale_weight")]
+            base = key[:-len(".scale_weight")]
             if base not in layer_info:
                 layer_info[base] = {}
             layer_info[base]["scale_weight"] = tensor
         elif key.endswith(".scale_input"):
-            base = key[: -len(".scale_input")]
+            base = key[:-len(".scale_input")]
             if base not in layer_info:
                 layer_info[base] = {}
             layer_info[base]["scale_input"] = tensor
         else:
             other_tensors[key] = tensor
 
+    tensor_shapes = {k: tuple(t.shape) for k, t in tensors.items()}
+    comfy_quant_dicts = extract_comfy_quant_dicts(tensors) if any(k.endswith(".comfy_quant") for k in tensors) else None
+    minimax_variant = detect_minimax_h3_variant(
+        tensors.keys(),
+        tensor_shapes=tensor_shapes,
+        comfy_quant_dicts=comfy_quant_dicts,
+    )
+
     # Process layers
     output_tensors: Dict[str, torch.Tensor] = {}
     fp8_layers = []
     hp_layers = []
+    folded_adaln_bases = set()
 
     for base_name, layer_data in tqdm(layer_info.items(), desc="Processing layers"):
         weight = layer_data.get("weight")
@@ -126,8 +137,15 @@ def convert_fp8_scaled_to_comfy_quant(input_file: str, output_file: str, hp_filt
                 output_tensors[f"{base_name}.scale_input"] = scale_input
             continue
 
-        # Detect if this is an FP8 layer by weight dtype
-        is_fp8 = weight.dtype == TARGET_FP8_DTYPE
+        is_folded_adaln = (
+            minimax_variant == "folded" and "adaln_proj" in base_name and "final_layer" not in base_name and weight.ndim == 2
+            and weight.shape[1] <= 8
+        )
+        if is_folded_adaln:
+            folded_adaln_bases.add(base_name)
+
+        # Detect if this is an FP8 layer by weight dtype (bypassing folded MiniMax-H3 rank-8 adaln_proj)
+        is_fp8 = weight.dtype == TARGET_FP8_DTYPE and not is_folded_adaln
 
         if is_fp8:
             # FP8 layer: rename scales and add .comfy_quant
@@ -231,7 +249,9 @@ def convert_fp8_scaled_to_comfy_quant(input_file: str, output_file: str, hp_filt
                 verbose(f"    → Format: {format_type} (scale ndim={scale_weight.ndim} unknown)")
 
             # Create .comfy_quant metadata
-            comfy_quant_tensor = create_comfy_quant_tensor(format_type, block_size=block_size, full_precision_matrix_mult=full_precision_mm if full_precision_mm else None)
+            comfy_quant_tensor = create_comfy_quant_tensor(
+                format_type, block_size=block_size, full_precision_matrix_mult=full_precision_mm if full_precision_mm else None
+            )
             output_tensors[f"{base_name}.comfy_quant"] = comfy_quant_tensor
 
             # Collect metadata if enabled
@@ -259,10 +279,20 @@ def convert_fp8_scaled_to_comfy_quant(input_file: str, output_file: str, hp_filt
     fixed_comfy_quant_count = 0
     for key, tensor in other_tensors.items():
         if key.endswith(".comfy_quant"):
+            base_name = key[:-len(".comfy_quant")]
+            if base_name in folded_adaln_bases:
+                verbose(f"  Skipping .comfy_quant for folded MiniMax-H3 rank-8 layer: {base_name}")
+                continue
             fixed_tensor, was_fixed = fix_comfy_quant_params_structure(tensor)
             if was_fixed:
                 fixed_comfy_quant_count += 1
             output_tensors[key] = fixed_tensor
+        elif key.endswith((".weight_scale", ".input_scale")):
+            base_name, scale_suffix = key.rsplit(".", 1)
+            if base_name in folded_adaln_bases:
+                verbose(f"  Removing dummy {scale_suffix} from folded MiniMax-H3 rank-8 layer: {base_name}")
+                continue
+            output_tensors[key] = tensor
         else:
             output_tensors[key] = tensor
 

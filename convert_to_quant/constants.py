@@ -5,6 +5,7 @@ Contains model-specific key name filters and dtype settings.
 """
 
 import re
+from typing import Dict, Optional, Tuple
 
 import torch
 
@@ -53,7 +54,22 @@ ZIMAGE_AVOID_KEY_NAMES = [
     "cap_embedder.0", "cap_pad_token", "attention_norm1", "attention_norm2", "ffn_norm1", "ffn_norm2", "k_norm", "q_norm",
     "x_pad_token"
 ]
-GEMMA4_AVOID_KEY_NAMES = ["audio", "per_layer_input_gate", "per_layer_projection", "vision", "multi_modal_projector"]
+GEMMA4_AVOID_KEY_NAMES = [
+    "audio",
+    "per_layer_input_gate",
+    "per_layer_projection",
+    "per_layer_model_projection",
+    "audio_projector",
+    "embedding_projection",
+    "patch_dense",
+    "patch_embedder.input_proj",
+    "subsample_conv_projection",
+    "audio_model.output_proj",
+    "vision",
+    "multi_modal_projector",
+]
+UMT5_LAYER_KEYNAMES = ["relative_attention_bias"]
+WEVISONE_VL_AVOID_KEY_NAMES = ["visual.", "mask_decoder."]
 
 # --- Layer key names for specific models (layers to include as high-precision) ---
 FLUX2_LAYER_KEYNAMES = ["stream_modulation", "guidance_in", "time_in", "final_layer", "img_in", "txt_in"]
@@ -65,9 +81,12 @@ RADIANCE_LAYER_KEYNAMES = ["img_in_patch", "nerf_final_layer_conv", "__x0__"]
 WAN_LAYER_KEYNAMES = [
     "text_embedding", "time_embedding", "audio_model.text_embedding", "casual_audio_encoder", "frame_packer",
     "trainable_cond_mask", "cond_encoder", "audio_model.time_embedding", "time_projection", "video_model.time_projection",
-    "head.head", "face_encoder.out_proj", "face_adapter", "audio_injector"
+    "head.head", "head_global.head", "img_emb_refimage.proj", "face_encoder.out_proj", "face_adapter", "audio_injector",
+    "motion_encoder", "music_encoder", "music_injector", "music_projection"
 ]
-QWEN_LAYER_KEYNAMES = ["time_text_embed", "img_in", "norm_out", "proj_out", "transformer_blocks.0.img_mod.1", "txt_in"]
+QWEN_LAYER_KEYNAMES = [
+    "time_text_embed", "img_in", "norm_out", "proj_out", "transformer_blocks.0.img_mod.1", "txt_in", "modulation.1."
+]
 ZIMAGE_LAYER_KEYNAMES = [
     "x_embedder", "clip_text_pooled_proj", "final_layer", "cap_embedder.1", "adaLN_modulation", "t_embedder", "time_text_embed"
 ]
@@ -76,9 +95,7 @@ ANIMA_LAYER_KEYNAMES = [
     "net.blocks.0.", "net.blocks.1.adaln_modulation", "final_layer", "llm_adapter", "t_embedder", "x_embedder"
 ]
 LENS_LAYER_KEYNAMES = ["time_text_embed", "img_in", "norm_out", "proj_out", "img_mod.1", "txt_mod.1", "txt_in"]
-QWEN_VLM_AVOID_KEY_NAMES = [
-    ".layers.0.", "lm_head", "embed_tokens", "in_proj_a", "in_proj_b", "visual.", "mtp."
-]
+QWEN_VLM_AVOID_KEY_NAMES = [".layers.0.", "lm_head", "embed_tokens", "in_proj_a", "in_proj_b", "visual.", "mtp."]
 QWEN35_AVOID_KEY_NAMES = QWEN_VLM_AVOID_KEY_NAMES
 LTXV2_LAYER_KEYNAMES = [
     "scale_shift_table",
@@ -117,21 +134,46 @@ IDEOGRAM4_LAYER_KEYNAMES = ["embed_image_indicator", "t_embedding", "llm_cond_pr
 MINIMAXH3_LAYER_KEYNAMES = [
     "audio_patch_proj", "condition_proj", "final_layer", "time_embedder", "token_refiner", "video_patch_proj"
 ]
+MINIMAXH3_CONTROLNET_LAYER_KEYNAMES = ["control_proj_in", "before_proj", "after_proj"]
+MINIMAXH3_FOLDED_LAYER_KEYNAMES = ["adaln_proj", "adaln_t_table", "control_proj_in", "before_proj", "after_proj"]
+DIRECT3D_LAYER_KEYNAMES = ["decoder.final_layer.linear", "decoder.input_proj", "decoder.res_blocks", "t_embedder", "x_embedder"]
+TRELLIS2_LAYER_KEYNAMES = ["adaLN_modulation", "input_layer", "out_layer", "t_embedder"]
+MINIMAX_MUSIC3_LAYER_KEYNAMES = ["timestep_features", "to_timestep_embed", "project_in", "project_out"]
+SEEDVR2_LAYER_KEYNAMES = ["vid_in.proj", "vid_out.proj", "txt_in", "emb_in.proj_in", "emb_in.proj_hid", "emb_in.proj_out"]
+MOSS_IMAGE_LAYER_KEYNAMES = [
+    "video_embedder", "final_linear_video", "time_embedding", "shared_block_modulation", "video_head_modulation",
+    "text_embedder"
+]
+FIBO2_LAYER_KEYNAMES = ["x_embedder", "t_embedder", "final_layer", "adaLN_modulation"]
+PAN2_LAYER_KEYNAMES = [
+    "adaln_t_table", "norm1.linear", "norm_out.linear", "x_embedder", "context_embedder", "context_refiner", "proj_out"
+]
+PIXELDIT_LAYER_KEYNAMES = [
+    "pixel_embedder", "s_embedder", "t_embedder", "final_layer", "adaLN_modulation", "lq_proj", "pit_lq_gate", "y_embedder"
+]
+PIXELDIT_LAYER_REGEXES = [r"(?:^|\.)pixel_blocks\.\d+\.mlp\."]
+MAGE_FLOW_LAYER_KEYNAMES = ["img_in", "norm_out", "proj_out", "time_text_embed", "txt_in"]
+MING_IMAGE_LAYER_KEYNAMES = ["cap_embedder.1", "final_layer", "t_embedder", "x_embedder"]
+HIDREAM_O1_LAYER_KEYNAMES = ["visual.patch_embed", "visual.pos_embed"]
 
 # --- Model Filter Registry ---
 # Each entry maps a CLI flag (--radiance, --flux2, etc.) to its layer patterns.
 # Keys:
-#   "help"     - Help text for CLI
-#   "category" - For grouping in --help-filters (text, diffusion, video, image)
-#   "exclude"  - Layers to skip quantization entirely (extends AVOID_KEY_NAMES)
-#   "highprec" - Layers to keep in high precision (not quantized)
-#   "remove"   - Layers to remove from output entirely (rare, e.g., T5XXL decoder)
+#   "help"           - Help text for CLI
+#   "category"       - For grouping in --help-filters (text, diffusion, video, image)
+#   "exclude"        - Layers to skip quantization entirely (extends AVOID_KEY_NAMES)
+#   "highprec"       - Layers to keep in high precision (not quantized)
+#   "exclude_regex"  - Regex patterns to skip quantization
+#   "highprec_regex" - Regex patterns to keep in high precision
+#   "remove"         - Layers to remove from output entirely (rare, e.g., T5XXL decoder)
+#   "alias_for"      - Optional target filter name to inherit config from
+#   "exclude_final_language_layer" - Dynamically skip highest language layer index
 
 MODEL_FILTERS = {
     # Text Encoders
     "gemma4": {
         "help":
-        "Gemma4 text/multimodal model: skip audio, per_layer_input_gate, per_layer_projection, vision, multi_modal_projector",
+        "Gemma4 text/multimodal model: skip audio, per_layer_input_gate, per_layer_projection, per_layer_model_projection, audio_projector, embedding_projection, patch_dense, patch_embedder.input_proj, subsample_conv_projection, audio_model.output_proj, vision, multi_modal_projector",
         "category": "text",
         "exclude": GEMMA4_AVOID_KEY_NAMES
     },
@@ -140,14 +182,23 @@ MODEL_FILTERS = {
         "category": "text",
         "exclude": QWEN_VLM_AVOID_KEY_NAMES,
         "exclude_final_language_layer": True,
-        "preserve_dtype": {
-            "bfloat16": [r".*"]
-        },
     },
     "qwen35": {
         "help": "Compatibility alias for --qwen_vlm",
         "category": "text",
         "alias_for": "qwen_vlm",
+    },
+    "umt5": {
+        "help": "UMT5 text encoder: skip norms/embeddings and keep relative_attention_bias high-precision",
+        "category": "text",
+        "exclude": AVOID_KEY_NAMES,
+        "highprec": UMT5_LAYER_KEYNAMES,
+    },
+    "wevisone_vl": {
+        "help": "WeVisOne-VL: skip visual encoder and mask_decoder layers",
+        "category": "text",
+        "exclude": WEVISONE_VL_AVOID_KEY_NAMES,
+        "exclude_final_language_layer": False,
     },
     "t5xxl": {
         "help": "T5-XXL text encoder: skip norms/biases, remove decoder layers",
@@ -214,20 +265,30 @@ MODEL_FILTERS = {
         "help": "Krea2: keep firs, las, tml, txtfusion, last.modulation, tpro layers high-precision",
         "category": "diffusion",
         "highprec": KREA2_LAYER_KEYNAMES,
-        "preserve_dtype": {
-            "float32": [
-                r"(?:^|\.)(?:first|last\.linear|tmlp\.(?:0|2)|tproj\.1|txtfusion\.projector|txtmlp\.(?:1|3))\.weight$"
-            ]
-        },
     },
     "ideogram4": {
         "help": "Ideogram4: keep embed_image_indicator, t_embedding, adaln_proj, final_layer, input_proj layers high-precision",
         "category": "diffusion",
         "highprec": IDEOGRAM4_LAYER_KEYNAMES
     },
+    "direct3d": {
+        "help": "Direct3D-v3: keep decoder input/res/final, t_embedder, and x_embedder high-precision",
+        "category": "diffusion",
+        "highprec": DIRECT3D_LAYER_KEYNAMES,
+    },
+    "trellis2": {
+        "help": "TRELLIS.2: keep adaLN_modulation, input_layer, out_layer, and t_embedder high-precision",
+        "category": "diffusion",
+        "highprec": TRELLIS2_LAYER_KEYNAMES,
+    },
+    "minimax_music3": {
+        "help": "MiniMax-Music-3 DiT: keep timestep_features, to_timestep_embed, project_in, and project_out high-precision",
+        "category": "diffusion",
+        "highprec": MINIMAX_MUSIC3_LAYER_KEYNAMES,
+    },
     # Video Models
     "wan": {
-        "help": "WAN video model: skip embeddings, encoders, head",
+        "help": "WAN video model: skip embeddings, encoders, head, dancer/motion/music layers",
         "category": "video",
         "exclude": AVOID_KEY_NAMES,
         "highprec": WAN_LAYER_KEYNAMES
@@ -238,9 +299,15 @@ MODEL_FILTERS = {
         "exclude": HUNYUAN_AVOID_KEY_NAMES
     },
     "minimaxh3": {
-        "help": "MiniMax H3: keep patch/condition/final/time and token-refiner layers high-precision",
+        "help":
+        "MiniMax H3: keep patch/condition/final/time/token-refiner, ControlNet, and folded SVD rank-8 adaln_proj/adaln_t_table layers high-precision (quantizes full adaln_proj)",
         "category": "video",
         "highprec": MINIMAXH3_LAYER_KEYNAMES
+    },
+    "seedvr2": {
+        "help": "SeedVR2: keep vid_in/out, txt_in, and emb_in projection layers high-precision",
+        "category": "video",
+        "highprec": SEEDVR2_LAYER_KEYNAMES,
     },
     # Image Models
     "qwen": {
@@ -266,6 +333,44 @@ MODEL_FILTERS = {
         "category": "image",
         "highprec": BOOGU_LAYER_KEYNAMES
     },
+    "moss_image": {
+        "help": "MOSS-Image: keep embedders, modulations, and final video linear high-precision",
+        "category": "image",
+        "highprec": MOSS_IMAGE_LAYER_KEYNAMES,
+    },
+    "fibo2": {
+        "help": "Fibo-2.0: keep x_embedder, t_embedder, final_layer, and adaLN_modulation high-precision",
+        "category": "image",
+        "highprec": FIBO2_LAYER_KEYNAMES,
+    },
+    "pan2": {
+        "help": "PAN2: keep curve-basis AdaLN, context_embedder, context_refiner, and proj_out high-precision",
+        "category": "image",
+        "highprec": PAN2_LAYER_KEYNAMES,
+    },
+    "pixeldit": {
+        "help":
+        "PixelDiT: keep embedders, final/adaLN, lq_proj/pit_lq_gate, and pixel_blocks MLP high-precision (quantizes pixel_blocks attn)",
+        "category": "image",
+        "highprec": PIXELDIT_LAYER_KEYNAMES,
+        "highprec_regex": PIXELDIT_LAYER_REGEXES,
+    },
+    "mage_flow": {
+        "help": "Mage-Flow: keep img_in, norm_out, proj_out, time_text_embed, and txt_in high-precision",
+        "category": "image",
+        "highprec": MAGE_FLOW_LAYER_KEYNAMES,
+    },
+    "ming_image": {
+        "help": "Ming-Image DiT: keep cap_embedder.1, final_layer, t_embedder, and x_embedder high-precision",
+        "category": "image",
+        "highprec": MING_IMAGE_LAYER_KEYNAMES,
+    },
+    "hidream_o1": {
+        "help": "HiDream-O1-Image: skip norms/embeddings and keep visual.patch_embed and visual.pos_embed high-precision",
+        "category": "image",
+        "exclude": AVOID_KEY_NAMES,
+        "highprec": HIDREAM_O1_LAYER_KEYNAMES,
+    },
     "ltxv2": {
         "help": "LTXv2: keep some transformer blocks high-precision and exclude vae and vocoder",
         "category": "video",
@@ -282,14 +387,51 @@ def get_model_filter_config(filter_name: str) -> dict:
     return config
 
 
-def resolve_model_filter_patterns(active_filters: dict, tensor_keys=()) -> dict:
-    resolved = {}
-    language_layer_re = re.compile(
-        r"(?:^|\.)(?P<prefix>(?:model\.)?language_model\.layers|model\.layers)\.(?P<index>\d+)\."
-    )
+def detect_minimax_h3_variant(
+    tensor_keys=(),
+    tensor_shapes: Optional[Dict[str, Tuple[int, ...]]] = None,
+    comfy_quant_dicts: Optional[Dict[str, dict]] = None,
+) -> str:
+    """Detect MiniMax H3 architecture variant: 'folded', 'full', or 'unknown'."""
     tensor_keys = tuple(tensor_keys)
 
-    for name, enabled in active_filters.items():
+    # Step 1: Unambiguous folded indicators (checked first so stale/malformed
+    # .comfy_quant on a folded layer cannot misclassify it as "full").
+    if any(k == "adaln_t_table" or k.endswith(".adaln_t_table") for k in tensor_keys):
+        return "folded"
+    if tensor_shapes:
+        for k, shape in tensor_shapes.items():
+            if k.endswith(".weight") and "adaln_proj" in k and "final_layer" not in k:
+                if len(shape) == 2 and shape[1] <= 8:
+                    return "folded"
+
+    # Step 2: comfy_quant_dicts (when non-empty dict is provided).
+    if comfy_quant_dicts and any("adaln_proj.linear" in base and "final_layer" not in base for base in comfy_quant_dicts):
+        return "full"
+
+    # Step 3: Full indicators from tensor_keys and tensor_shapes.
+    if any(k.startswith("time_embedder.") or ".time_embedder." in k for k in tensor_keys):
+        return "full"
+    if tensor_shapes:
+        for k, shape in tensor_shapes.items():
+            if k.endswith(".weight") and "adaln_proj" in k and "final_layer" not in k:
+                if len(shape) == 2 and shape[1] > 8:
+                    return "full"
+
+    return "unknown"
+
+
+def resolve_model_filter_patterns(
+    active_filters: Optional[dict],
+    tensor_keys=(),
+    tensor_shapes: Optional[Dict[str, Tuple[int, ...]]] = None,
+    comfy_quant_dicts: Optional[Dict[str, dict]] = None,
+) -> dict:
+    resolved = {}
+    language_layer_re = re.compile(r"(?:^|\.)(?P<prefix>(?:model\.)?language_model\.layers|model\.layers)\.(?P<index>\d+)\.")
+    tensor_keys = tuple(tensor_keys)
+
+    for name, enabled in (active_filters or {}).items():
         if not enabled or name not in MODEL_FILTERS:
             continue
         config = get_model_filter_config(name)
@@ -306,12 +448,63 @@ def resolve_model_filter_patterns(active_filters: dict, tensor_keys=()) -> dict:
                 final_indices[prefix] = max(index, final_indices.get(prefix, index))
             patterns.extend(f"{prefix}.{index}." for prefix, index in final_indices.items())
 
+        if name == "minimaxh3" or MODEL_FILTERS[name].get("alias_for") == "minimaxh3":
+            patterns.extend(MINIMAXH3_CONTROLNET_LAYER_KEYNAMES)
+            variant = detect_minimax_h3_variant(
+                tensor_keys,
+                tensor_shapes=tensor_shapes,
+                comfy_quant_dicts=comfy_quant_dicts,
+            )
+            if variant == "folded":
+                patterns.extend(["adaln_proj", "adaln_t_table"])
+
         resolved[name] = tuple(dict.fromkeys(patterns))
 
     return resolved
 
 
-def build_exclusion_patterns(active_filters: dict, tensor_keys=()) -> tuple:
+def resolve_model_filter_regexes(active_filters: Optional[dict]) -> dict:
+    """Return {filter_name: tuple(re.compile(p) for p in ...)} for enabled filters."""
+    resolved = {}
+    for name, enabled in (active_filters or {}).items():
+        if not enabled or name not in MODEL_FILTERS:
+            continue
+        config = get_model_filter_config(name)
+        raw_patterns = list(config.get("exclude_regex", [])) + list(config.get("highprec_regex", []))
+        if not raw_patterns:
+            continue
+        deduped = tuple(dict.fromkeys(raw_patterns))
+        resolved[name] = tuple(re.compile(p) for p in deduped)
+    return resolved
+
+
+def key_matches_model_filters(
+    key: str,
+    resolved_patterns: dict,
+    resolved_regexes: Optional[dict] = None,
+) -> Optional[str]:
+    """Return matching filter_name if key matches any substring or regex pattern, else None."""
+    for filter_name, patterns in (resolved_patterns or {}).items():
+        if any(pattern in key for pattern in patterns):
+            return filter_name
+        if resolved_regexes and filter_name in resolved_regexes:
+            if any(regex.search(key) for regex in resolved_regexes[filter_name]):
+                return filter_name
+    if resolved_regexes:
+        for filter_name, regexes in resolved_regexes.items():
+            if resolved_patterns and filter_name in resolved_patterns:
+                continue
+            if any(regex.search(key) for regex in regexes):
+                return filter_name
+    return None
+
+
+def build_exclusion_patterns(
+    active_filters: dict,
+    tensor_keys=(),
+    tensor_shapes: Optional[Dict[str, Tuple[int, ...]]] = None,
+    comfy_quant_dicts: Optional[Dict[str, dict]] = None,
+) -> tuple:
     """
     Build layer skip/remove patterns from active filter flags.
 
@@ -329,7 +522,12 @@ def build_exclusion_patterns(active_filters: dict, tensor_keys=()) -> tuple:
     skip = []
     remove = []
 
-    for name, patterns in resolve_model_filter_patterns(active_filters, tensor_keys).items():
+    for name, patterns in resolve_model_filter_patterns(
+        active_filters,
+        tensor_keys,
+        tensor_shapes=tensor_shapes,
+        comfy_quant_dicts=comfy_quant_dicts,
+    ).items():
         skip.extend(patterns)
         remove.extend(get_model_filter_config(name).get("remove", []))
 

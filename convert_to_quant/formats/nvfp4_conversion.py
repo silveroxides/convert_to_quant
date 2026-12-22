@@ -15,10 +15,10 @@ from typing import Dict, Optional
 import torch
 from safetensors.torch import save_file
 
-from ..constants import AVOID_KEY_NAMES, COMPUTE_DTYPE, FP4_BLOCK_SIZE, NORMALIZE_SCALES_ENABLED, resolve_model_filter_patterns
+from ..constants import AVOID_KEY_NAMES, COMPUTE_DTYPE, FP4_BLOCK_SIZE, NORMALIZE_SCALES_ENABLED, key_matches_model_filters, resolve_model_filter_patterns, resolve_model_filter_regexes
 from ..converters.learned_nvfp4 import LearnedNVFP4Converter
 from ..converters.nvfp4_converter import NVFP4Converter
-from ..utils.comfy_quant import should_skip_layer_for_performance
+from ..utils.comfy_quant import extract_comfy_quant_dicts, should_skip_layer_for_performance
 from ..utils.logging import error, info, log_debug, minimal, verbose, warning
 from ..utils.memory_efficient_loader import UnifiedSafetensorsLoader
 from ..utils.output_dtype import cast_unquantized_weights, compile_preserve_layers, resolve_output_dtype
@@ -185,7 +185,16 @@ def convert_to_nvfp4(
         return
 
     all_keys = loader.keys()
-    for patterns in resolve_model_filter_patterns(active_filters, all_keys).values():
+    tensor_shapes = {k: loader.get_shape(k) for k in all_keys}
+    comfy_quant_dicts = extract_comfy_quant_dicts(loader) if any(k.endswith(".comfy_quant") for k in all_keys) else None
+    resolved_filter_patterns = resolve_model_filter_patterns(
+        active_filters,
+        all_keys,
+        tensor_shapes=tensor_shapes,
+        comfy_quant_dicts=comfy_quant_dicts,
+    )
+    resolved_filter_regexes = resolve_model_filter_regexes(active_filters)
+    for patterns in resolved_filter_patterns.values():
         exclude_patterns.extend(patterns)
 
     # Read original file metadata to preserve during conversion
@@ -217,9 +226,10 @@ def convert_to_nvfp4(
         base_key = key.rsplit(".weight", 1)[0]
         exclusion_reason = ""
 
-        # Check exclusion patterns (substring match)
-        if any(pattern in key for pattern in exclude_patterns):
-            exclusion_reason = "Exclusion pattern match"
+        # Check exclusion patterns (substring and regex match)
+        matched_filter = key_matches_model_filters(key, resolved_filter_patterns, resolved_filter_regexes)
+        if any(pattern in key for pattern in exclude_patterns) or matched_filter is not None:
+            exclusion_reason = f"{matched_filter} filter match" if matched_filter else "Exclusion pattern match"
 
         # Check --exclude-layers regex pattern
         if not exclusion_reason and exclude_regex_pattern and exclude_regex_pattern.search(key):
@@ -231,6 +241,13 @@ def convert_to_nvfp4(
             output_tensors[key] = tensor
             skipped_count += 1
             continue
+
+        # Defensive MiniMax-H3 folded rank-8 guard: keep adaln_proj unquantized
+        if (
+            not exclusion_reason and active_filters.get("minimaxh3") and "adaln_proj" in key and "final_layer" not in key
+            and tensor.ndim == 2 and tensor.shape[1] <= 8
+        ):
+            exclusion_reason = "MiniMax-H3 folded rank-8 adaln_proj guard"
 
         # Skip if exclusion pattern matched
         if exclusion_reason:
