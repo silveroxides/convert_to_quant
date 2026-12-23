@@ -69,6 +69,7 @@ class BaseLearnedConverter(ABC):
         oom_fallback_device: str = "cpu",
         oom_fallback_simple: bool = False,
         oom_max_attempts: int = 10,
+        low_memory: bool = False,
         **kwargs,
     ):
         """
@@ -104,6 +105,7 @@ class BaseLearnedConverter(ABC):
             oom_fallback_device: Valid torch.device string for OOM fallback
             oom_fallback_simple: Allow simple quantization fallback after OOM retries
             oom_max_attempts: Maximum OOM recovery attempts (>= 1)
+            low_memory: Offload finished chunk buffers to CPU when running on CUDA
             **kwargs: Additional optimizer-specific parameters (e.g., lr)
         """
         if chunk_budget is None:
@@ -136,6 +138,7 @@ class BaseLearnedConverter(ABC):
         self.oom_fallback_device = oom_fallback_device
         self.oom_fallback_simple = oom_fallback_simple
         self.oom_max_attempts = oom_max_attempts
+        self.low_memory = low_memory
 
         # Optimizer configuration
         self.optimizer_choice = optimizer
@@ -284,7 +287,9 @@ class BaseLearnedConverter(ABC):
 
         with torch.no_grad():
             # Ensure everything is on same device and float32 for SVD
-            error = (W_orig - W_dequant).to(device=W_orig.device, dtype=torch.float32)
+            W_dequant_dev = W_dequant.to(device=W_orig.device, dtype=torch.float32)
+            error = W_orig.to(dtype=torch.float32) - W_dequant_dev
+            del W_dequant_dev
 
             # Flatten if necessary (for convs)
             if error.ndim > 2:
@@ -513,6 +518,39 @@ class BaseLearnedConverter(ABC):
             return _normalize(dev1) == _normalize(dev2)
         except (RuntimeError, ValueError, TypeError):
             return False
+
+    def _chunk_output_device(self) -> Union[str, torch.device]:
+        """Return CPU when low-memory offloading is enabled on CUDA, else self.device."""
+        if self.low_memory and self._is_cuda_device(self.device):
+            return "cpu"
+        return self.device
+
+    def _store_chunk(self, dst: torch.Tensor, row_slice: slice, src: torch.Tensor) -> None:
+        """Assign src into dst[row_slice], moving device/dtype synchronously only when needed."""
+        if src.device != dst.device or src.dtype != dst.dtype:
+            transferred = src.to(device=dst.device, dtype=dst.dtype, non_blocking=False)
+            dst[row_slice] = transferred
+            del transferred
+        else:
+            dst[row_slice] = src
+
+    def _move_for_chunk(
+        self,
+        tensor: torch.Tensor,
+        row_slice: slice,
+        dtype: Optional[torch.dtype] = None,
+    ) -> torch.Tensor:
+        """Return tensor[row_slice] on self.device (cast to dtype if given) without extra copies."""
+        chunk = tensor[row_slice]
+        needs_device = not self._devices_equal(chunk.device, self.device)
+        needs_dtype = dtype is not None and chunk.dtype != dtype
+        if not needs_device and not needs_dtype:
+            return chunk
+        if needs_device and needs_dtype:
+            return chunk.to(device=self.device, dtype=dtype)
+        if needs_device:
+            return chunk.to(device=self.device)
+        return chunk.to(dtype=dtype)
 
     def _maybe_empty_cache(self, force: bool = False) -> None:
         """Clear CUDA cache when enabled or forced and converter device is CUDA."""

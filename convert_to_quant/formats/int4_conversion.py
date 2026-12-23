@@ -113,6 +113,7 @@ def convert_to_int4(
         no_learned_rounding=simple,
         calib_scale=calib_scale,
         has_bias=True,
+        low_memory=low_memory,
         chunk_budget=resolved_chunk_budget,
         row_chunk_size=row_chunk_size,
         chunk_empty_cache=chunk_empty_cache,

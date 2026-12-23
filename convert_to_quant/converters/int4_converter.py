@@ -452,19 +452,21 @@ class INT4Converter(BaseLearnedConverter):
             )
 
         # Baseline quantization (simple RTN)
+        out_device = self._chunk_output_device()
         chunk_rows = self._compute_chunk_rows(rows, N, step=1)
         if chunk_rows < rows:
             chunk_desc = (
                 f"row_chunk_size={self.row_chunk_size}" if self.row_chunk_size is not None else f"budget={self.chunk_budget}"
             )
             verbose(f"    - Processing INT4 quantization in row chunks of {chunk_rows}/{rows} ({chunk_desc})...")
-            qdata = torch.empty((rows, N), dtype=torch.int8, device=self.device)
-            scale = torch.empty(rows, dtype=torch.float32, device=self.device)
+            qdata = torch.empty((rows, N), dtype=torch.int8, device=out_device)
+            scale = torch.empty(rows, dtype=torch.float32, device=out_device)
             for r0 in range(0, rows, chunk_rows):
                 r1 = min(r0 + chunk_rows, rows)
-                qc, sc = quantize_int4_rowwise(W_rot[r0:r1])
-                qdata[r0:r1] = qc
-                scale[r0:r1] = sc
+                row_slice = slice(r0, r1)
+                qc, sc = quantize_int4_rowwise(W_rot[row_slice])
+                self._store_chunk(qdata, row_slice, qc)
+                self._store_chunk(scale, row_slice, sc)
                 del qc, sc
             self._maybe_empty_cache()
         else:
@@ -472,30 +474,49 @@ class INT4Converter(BaseLearnedConverter):
 
         # Learned AdaRound optimization path
         if not self.no_learned_rounding and self.num_iter > 0 and X_rot is not None:
+            if not self._devices_equal(qdata.device, self.device):
+                qdata = qdata.to(self.device)
+            if not self._devices_equal(scale.device, self.device):
+                scale = scale.to(self.device)
             if self.scale_optimization == "dualround":
                 verbose("    - Scale Optimization: DUALROUND (Pass 1)")
                 qdata, scale = self._optimize_int4_adaround(W_rot, qdata, scale, X_rot, Y_ref)
 
                 verbose("    - Scale Optimization: Re-estimating scales based on Pass 1 output...")
-                scale_broadcast = scale.unsqueeze(1) if scale.dim() == 1 else scale
-                dequant_opt = qdata.to(COMPUTE_DTYPE) * scale_broadcast
-                row_max_opt = dequant_opt.abs().amax(dim=-1)
-                scale_opt = (row_max_opt.clamp_min(1e-12) / float(INT4_SYMMETRIC_MAX)).to(SCALE_DTYPE)
                 if chunk_rows < rows:
+                    row_max_opt = torch.empty(rows, dtype=COMPUTE_DTYPE, device=self.device)
+                    with torch.no_grad():
+                        for r0 in range(0, rows, chunk_rows):
+                            r1 = min(r0 + chunk_rows, rows)
+                            row_slice = slice(r0, r1)
+                            q_c = self._move_for_chunk(qdata, row_slice, dtype=COMPUTE_DTYPE)
+                            s_c = self._move_for_chunk(scale, row_slice, dtype=COMPUTE_DTYPE)
+                            if s_c.dim() == 1:
+                                s_c = s_c.unsqueeze(1)
+                            dq_opt_c = q_c * s_c
+                            row_max_opt[row_slice] = dq_opt_c.abs().amax(dim=-1)
+                            del q_c, s_c, dq_opt_c
+                    scale_opt = (row_max_opt.clamp_min(1e-12) / float(INT4_SYMMETRIC_MAX)).to(SCALE_DTYPE)
                     for r0 in range(0, rows, chunk_rows):
                         r1 = min(r0 + chunk_rows, rows)
-                        qc, _ = quantize_int4_rowwise(W_rot[r0:r1])
-                        qdata[r0:r1] = qc
+                        row_slice = slice(r0, r1)
+                        qc, _ = quantize_int4_rowwise(W_rot[row_slice])
+                        self._store_chunk(qdata, row_slice, qc)
                         del qc
                     self._maybe_empty_cache()
+                    del row_max_opt
                 else:
+                    scale_broadcast = scale.unsqueeze(1) if scale.dim() == 1 else scale
+                    dequant_opt = qdata.to(COMPUTE_DTYPE) * scale_broadcast
+                    row_max_opt = dequant_opt.abs().amax(dim=-1)
+                    scale_opt = (row_max_opt.clamp_min(1e-12) / float(INT4_SYMMETRIC_MAX)).to(SCALE_DTYPE)
                     qdata, _ = quantize_int4_rowwise(W_rot)
+                    del dequant_opt, row_max_opt
                 scale = scale_opt
 
-                del dequant_opt, row_max_opt, scale_opt
+                del scale_opt
                 gc.collect()
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                self._maybe_empty_cache(force=True)
 
                 verbose("    - Scale Optimization: DUALROUND (Pass 2)")
                 qdata, scale = self._optimize_int4_adaround(W_rot, qdata, scale, X_rot, Y_ref)
@@ -503,22 +524,50 @@ class INT4Converter(BaseLearnedConverter):
                 verbose("    - Applying SVD-guided AdaRound optimization for INT4 ConvRot W4A4...")
                 qdata, scale = self._optimize_int4_adaround(W_rot, qdata, scale, X_rot, Y_ref)
 
-        # Dequantize in rotated space: dq_rot = qdata * scale
-        scale_broadcast = scale.unsqueeze(1) if scale.dim() == 1 else scale
-        dequantized_rotated = qdata.to(COMPUTE_DTYPE) * scale_broadcast
-
-        # Un-rotate to return dequantized weights in the original basis
-        dequantized = rotate_weight(dequantized_rotated, H, layer_group_size)
-
+        use_chunked_dequant = chunk_rows < rows or self.low_memory
+        compute_bias = layer_has_bias and X_rot is not None and Y_ref is not None
         extra_tensors: Dict[str, torch.Tensor] = {}
 
-        # Residual bias calibration
-        if layer_has_bias and X_rot is not None and Y_ref is not None:
+        if use_chunked_dequant:
+            dequantized = torch.empty((rows, N), dtype=COMPUTE_DTYPE, device=out_device)
+            bias_adj = torch.empty(rows, dtype=COMPUTE_DTYPE, device=self.device) if compute_bias else None
             with torch.no_grad():
-                Y_quant = X_rot @ dequantized_rotated.T
-                bias_adj = (Y_ref - Y_quant).mean(dim=0)
+                for r0 in range(0, rows, chunk_rows):
+                    r1 = min(r0 + chunk_rows, rows)
+                    row_slice = slice(r0, r1)
+                    q_chunk = self._move_for_chunk(qdata, row_slice, dtype=COMPUTE_DTYPE)
+                    s_chunk = self._move_for_chunk(scale, row_slice, dtype=COMPUTE_DTYPE)
+                    if s_chunk.dim() == 1:
+                        s_chunk = s_chunk.unsqueeze(1)
+                    dq_rot_chunk = q_chunk * s_chunk
+                    if compute_bias:
+                        y_quant_chunk = X_rot @ dq_rot_chunk.T
+                        bias_adj[row_slice] = (Y_ref[:, row_slice] - y_quant_chunk).mean(dim=0)
+                        del y_quant_chunk
+                    dq_chunk = rotate_weight(dq_rot_chunk, H, layer_group_size)
+                    self._store_chunk(dequantized, row_slice, dq_chunk)
+                    del q_chunk, s_chunk, dq_rot_chunk, dq_chunk
+            if compute_bias:
                 extra_tensors["bias_correction"] = bias_adj.cpu()
                 verbose(f"    - Phase 4: Residual Bias Calibration (bias correction norm: {bias_adj.norm().item():.6f})")
+                del bias_adj
+            self._maybe_empty_cache()
+            dequantized_rotated = None
+        else:
+            # Dequantize in rotated space: dq_rot = qdata * scale
+            scale_broadcast = scale.unsqueeze(1) if scale.dim() == 1 else scale
+            dequantized_rotated = qdata.to(COMPUTE_DTYPE) * scale_broadcast
+
+            # Un-rotate to return dequantized weights in the original basis
+            dequantized = rotate_weight(dequantized_rotated, H, layer_group_size)
+
+            # Residual bias calibration
+            if compute_bias:
+                with torch.no_grad():
+                    Y_quant = X_rot @ dequantized_rotated.T
+                    bias_adj = (Y_ref - Y_quant).mean(dim=0)
+                    extra_tensors["bias_correction"] = bias_adj.cpu()
+                    verbose(f"    - Phase 4: Residual Bias Calibration (bias correction norm: {bias_adj.norm().item():.6f})")
 
         # Pack signed int4 (in int8 container) 2-per-byte row-major
         packed = pack_int4_row_major(qdata)

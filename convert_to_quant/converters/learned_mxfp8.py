@@ -152,20 +152,24 @@ class LearnedMXFP8Converter(BaseLearnedConverter):
 
         # Compute initial block scales
         block_scales_e8m0, block_scales_f32, zero_mask = self._compute_block_scales(W_float32, M, N)
+        out_device = self._chunk_output_device()
+        chunk_rows = self._compute_chunk_rows(M, N, step=self.block_size)
 
         if self.no_learned_rounding:
             # Simple quantization without optimization
-            chunk_rows = self._compute_chunk_rows(M, N, step=self.block_size)
             if chunk_rows < M:
                 chunk_desc = (
                     f"row_chunk_size={self.row_chunk_size}"
                     if self.row_chunk_size is not None else f"budget={self.chunk_budget}"
                 )
                 verbose(f"    - Processing MXFP8 quantization in row chunks of {chunk_rows}/{M} ({chunk_desc})...")
-                qdata = torch.empty((M, N), dtype=MXFP8_DTYPE, device=self.device)
+                qdata = torch.empty((M, N), dtype=MXFP8_DTYPE, device=out_device)
                 for r0 in range(0, M, chunk_rows):
                     r1 = min(r0 + chunk_rows, M)
-                    qdata[r0:r1] = self._simple_quantize(W_float32[r0:r1], block_scales_f32[r0:r1], zero_mask[r0:r1])
+                    row_slice = slice(r0, r1)
+                    q_chunk = self._simple_quantize(W_float32[row_slice], block_scales_f32[row_slice], zero_mask[row_slice])
+                    self._store_chunk(qdata, row_slice, q_chunk)
+                    del q_chunk
                 self._maybe_empty_cache()
             else:
                 qdata = self._simple_quantize(W_float32, block_scales_f32, zero_mask)
@@ -178,18 +182,36 @@ class LearnedMXFP8Converter(BaseLearnedConverter):
         # Convert block scales to cuBLAS tiled layout
         blocked_scales = mxfp8_to_blocked(block_scales_e8m0, flatten=False)
 
+        # Release input weights before dequantization to reduce peak VRAM
+        del W_float32
+
         # Dequantize for bias correction / output
-        dequantized = self._dequantize(qdata, block_scales_f32, W_float32.shape)
+        if chunk_rows < M:
+            dequantized = torch.empty((M, N), dtype=COMPUTE_DTYPE, device=out_device)
+            for r0 in range(0, M, chunk_rows):
+                r1 = min(r0 + chunk_rows, M)
+                row_slice = slice(r0, r1)
+                q_chunk = self._move_for_chunk(qdata, row_slice)
+                scale_chunk = self._move_for_chunk(block_scales_f32, row_slice)
+                dq_chunk = self._dequantize(q_chunk, scale_chunk, (r1 - r0, N))
+                self._store_chunk(dequantized, row_slice, dq_chunk)
+                del q_chunk, scale_chunk, dq_chunk
+        else:
+            dequantized = self._dequantize(qdata, block_scales_f32, (M, N))
 
         # Cleanup
-        del W_float32
         gc.collect()
         self._maybe_empty_cache()
 
         # Error Correction LoRA extraction
         extra_tensors = {}
         if self._should_extract_lora(key, orig_shape, depth):
-            lora_data = self._extract_error_lora(W_float32_for_lora, dequantized)
+            dequant_for_lora = (
+                dequantized if self._devices_equal(dequantized.device, W_float32_for_lora.device) else
+                dequantized.to(W_float32_for_lora.device)
+            )
+            lora_data = self._extract_error_lora(W_float32_for_lora, dequant_for_lora)
+            del dequant_for_lora
             if lora_data:
                 extra_tensors.update(lora_data)
 

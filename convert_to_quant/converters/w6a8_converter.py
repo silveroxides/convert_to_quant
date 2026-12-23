@@ -438,26 +438,28 @@ class W6A8Converter(BaseLearnedConverter):
             )
 
         # Baseline quantization (simple 2-pass ALS + grid-aware scale search)
+        out_device = self._chunk_output_device()
         chunk_rows = self._compute_chunk_rows(rows, K, step=1)
         if chunk_rows < rows:
             chunk_desc = (
                 f"row_chunk_size={self.row_chunk_size}" if self.row_chunk_size is not None else f"budget={self.chunk_budget}"
             )
             verbose(f"    - Processing W6A8 quantization in row chunks of {chunk_rows}/{rows} ({chunk_desc})...")
-            unsigned_codes = torch.empty((rows, K), dtype=torch.int32, device=self.device)
-            s_rel = torch.empty((rows, K // self.group_size), dtype=self.scale_dtype, device=self.device)
-            s_channel = torch.empty(rows, dtype=torch.float32, device=self.device)
+            unsigned_codes = torch.empty((rows, K), dtype=torch.int32, device=out_device)
+            s_rel = torch.empty((rows, K // self.group_size), dtype=self.scale_dtype, device=out_device)
+            s_channel = torch.empty(rows, dtype=torch.float32, device=out_device)
             for r0 in range(0, rows, chunk_rows):
                 r1 = min(r0 + chunk_rows, rows)
+                row_slice = slice(r0, r1)
                 u_chunk, s_rel_chunk, s_ch_chunk = quantize_w6a8_grouped(
-                    W_rot[r0:r1],
+                    W_rot[row_slice],
                     group_size=self.group_size,
                     scale_dtype=self.scale_dtype,
                     scale_search=self.scale_search,
                 )
-                unsigned_codes[r0:r1] = u_chunk
-                s_rel[r0:r1] = s_rel_chunk
-                s_channel[r0:r1] = s_ch_chunk
+                self._store_chunk(unsigned_codes, row_slice, u_chunk)
+                self._store_chunk(s_rel, row_slice, s_rel_chunk)
+                self._store_chunk(s_channel, row_slice, s_ch_chunk)
                 del u_chunk, s_rel_chunk, s_ch_chunk
             self._maybe_empty_cache()
         else:
@@ -470,6 +472,12 @@ class W6A8Converter(BaseLearnedConverter):
 
         # Learned AdaRound optimization path
         if not self.no_learned_rounding and self.num_iter > 0 and X_rot is not None:
+            if not self._devices_equal(unsigned_codes.device, self.device):
+                unsigned_codes = unsigned_codes.to(self.device)
+            if not self._devices_equal(s_rel.device, self.device):
+                s_rel = s_rel.to(self.device)
+            if not self._devices_equal(s_channel.device, self.device):
+                s_channel = s_channel.to(self.device)
             if self.scale_optimization == "dualround":
                 verbose("    - Scale Optimization: DUALROUND (Pass 1)")
                 unsigned_codes, s_rel, s_channel = self._optimize_w6a8_adaround(
@@ -477,40 +485,61 @@ class W6A8Converter(BaseLearnedConverter):
                 )
 
                 verbose("    - Scale Optimization: Re-estimating dual scales based on Pass 1 output...")
-                eff_scale_p1 = self._effective_scale(s_rel, s_channel)
-                dequant_opt = (unsigned_codes.to(COMPUTE_DTYPE) - 32.0) * eff_scale_p1
                 groups = K // self.group_size
-                group_max_opt = dequant_opt.view(rows, groups, self.group_size).abs().amax(dim=-1)
-                group_scale_opt = (group_max_opt / float(W6A8_LEVELS)).clamp(min=1e-8)
-                s_channel = (dequant_opt.abs().amax(dim=-1) / 127.0).clamp(min=1e-8).to(SCALE_DTYPE)
-                s_rel = (group_scale_opt / s_channel.unsqueeze(1)).float()
-                if self.scale_dtype != torch.float32:
-                    s_rel = s_rel.to(self.scale_dtype)
-                s_rel = s_rel.contiguous()
                 if chunk_rows < rows:
+                    group_max_opt = torch.empty((rows, groups), dtype=COMPUTE_DTYPE, device=self.device)
+                    row_max_opt = torch.empty(rows, dtype=COMPUTE_DTYPE, device=self.device)
+                    with torch.no_grad():
+                        for r0 in range(0, rows, chunk_rows):
+                            r1 = min(r0 + chunk_rows, rows)
+                            row_slice = slice(r0, r1)
+                            u_c = self._move_for_chunk(unsigned_codes, row_slice, dtype=COMPUTE_DTYPE)
+                            sr_c = self._move_for_chunk(s_rel, row_slice)
+                            sc_c = self._move_for_chunk(s_channel, row_slice)
+                            eff_c = self._effective_scale(sr_c, sc_c)
+                            dq_opt_c = (u_c - 32.0) * eff_c
+                            group_max_opt[row_slice] = dq_opt_c.view(r1 - r0, groups, self.group_size).abs().amax(dim=-1)
+                            row_max_opt[row_slice] = dq_opt_c.abs().amax(dim=-1)
+                            del u_c, sr_c, sc_c, eff_c, dq_opt_c
+                    group_scale_opt = (group_max_opt / float(W6A8_LEVELS)).clamp(min=1e-8)
+                    s_channel = (row_max_opt / 127.0).clamp(min=1e-8).to(SCALE_DTYPE)
+                    s_rel = (group_scale_opt / s_channel.unsqueeze(1)).float()
+                    if self.scale_dtype != torch.float32:
+                        s_rel = s_rel.to(self.scale_dtype)
+                    s_rel = s_rel.contiguous()
+                    del group_max_opt, row_max_opt, group_scale_opt
                     for r0 in range(0, rows, chunk_rows):
                         r1 = min(r0 + chunk_rows, rows)
+                        row_slice = slice(r0, r1)
                         u_chunk, _, _ = quantize_w6a8_grouped(
-                            W_rot[r0:r1],
+                            W_rot[row_slice],
                             group_size=self.group_size,
                             scale_dtype=self.scale_dtype,
                             scale_search=self.scale_search,
                         )
-                        unsigned_codes[r0:r1] = u_chunk
+                        self._store_chunk(unsigned_codes, row_slice, u_chunk)
                         del u_chunk
                     self._maybe_empty_cache()
                 else:
+                    eff_scale_p1 = self._effective_scale(s_rel, s_channel)
+                    dequant_opt = (unsigned_codes.to(COMPUTE_DTYPE) - 32.0) * eff_scale_p1
+                    group_max_opt = dequant_opt.view(rows, groups, self.group_size).abs().amax(dim=-1)
+                    group_scale_opt = (group_max_opt / float(W6A8_LEVELS)).clamp(min=1e-8)
+                    s_channel = (dequant_opt.abs().amax(dim=-1) / 127.0).clamp(min=1e-8).to(SCALE_DTYPE)
+                    s_rel = (group_scale_opt / s_channel.unsqueeze(1)).float()
+                    if self.scale_dtype != torch.float32:
+                        s_rel = s_rel.to(self.scale_dtype)
+                    s_rel = s_rel.contiguous()
                     unsigned_codes, _, _ = quantize_w6a8_grouped(
                         W_rot,
                         group_size=self.group_size,
                         scale_dtype=self.scale_dtype,
                         scale_search=self.scale_search,
                     )
+                    del eff_scale_p1, dequant_opt, group_max_opt, group_scale_opt
 
-                del eff_scale_p1, dequant_opt, group_max_opt, group_scale_opt
                 gc.collect()
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                self._maybe_empty_cache(force=True)
 
                 verbose("    - Scale Optimization: DUALROUND (Pass 2)")
                 unsigned_codes, s_rel, s_channel = self._optimize_w6a8_adaround(
@@ -524,22 +553,50 @@ class W6A8Converter(BaseLearnedConverter):
 
         # Pack 6-bit codes (nibble plane + 2-bit high plane)
         packed = pack_int6_w6a8(unsigned_codes)
+        del unsigned_codes
 
-        # Dequantize in rotated space through the exact runtime INT8 grid
-        dequantized_rotated = dequantize_w6a8_rotated(packed, s_rel, s_channel, group_size=self.group_size)
-
-        # Un-rotate to return dequantized weights in the original basis
-        dequantized = rotate_weight(dequantized_rotated, H, layer_convrot_gs)
-
+        use_chunked_dequant = chunk_rows < rows or self.low_memory
+        compute_bias = layer_has_bias and X_rot is not None and Y_ref is not None
         extra_tensors: Dict[str, torch.Tensor] = {}
 
-        # Residual bias calibration
-        if layer_has_bias and X_rot is not None and Y_ref is not None:
+        if use_chunked_dequant:
+            dequantized = torch.empty((rows, K), dtype=COMPUTE_DTYPE, device=out_device)
+            bias_adj = torch.empty(rows, dtype=COMPUTE_DTYPE, device=self.device) if compute_bias else None
             with torch.no_grad():
-                Y_quant = X_rot @ dequantized_rotated.T
-                bias_adj = (Y_ref - Y_quant).mean(dim=0)
+                for r0 in range(0, rows, chunk_rows):
+                    r1 = min(r0 + chunk_rows, rows)
+                    row_slice = slice(r0, r1)
+                    packed_c = self._move_for_chunk(packed, row_slice)
+                    s_rel_c = self._move_for_chunk(s_rel, row_slice)
+                    s_ch_c = self._move_for_chunk(s_channel, row_slice)
+                    dq_rot_chunk = dequantize_w6a8_rotated(packed_c, s_rel_c, s_ch_c, group_size=self.group_size)
+                    if compute_bias:
+                        y_quant_chunk = X_rot @ dq_rot_chunk.T
+                        bias_adj[row_slice] = (Y_ref[:, row_slice] - y_quant_chunk).mean(dim=0)
+                        del y_quant_chunk
+                    dq_chunk = rotate_weight(dq_rot_chunk, H, layer_convrot_gs)
+                    self._store_chunk(dequantized, row_slice, dq_chunk)
+                    del packed_c, s_rel_c, s_ch_c, dq_rot_chunk, dq_chunk
+            if compute_bias:
                 extra_tensors["bias_correction"] = bias_adj.cpu()
                 verbose(f"    - Phase 4: Residual Bias Calibration (bias correction norm: {bias_adj.norm().item():.6f})")
+                del bias_adj
+            self._maybe_empty_cache()
+            dequantized_rotated = None
+        else:
+            # Dequantize in rotated space through the exact runtime INT8 grid
+            dequantized_rotated = dequantize_w6a8_rotated(packed, s_rel, s_channel, group_size=self.group_size)
+
+            # Un-rotate to return dequantized weights in the original basis
+            dequantized = rotate_weight(dequantized_rotated, H, layer_convrot_gs)
+
+            # Residual bias calibration
+            if compute_bias:
+                with torch.no_grad():
+                    Y_quant = X_rot @ dequantized_rotated.T
+                    bias_adj = (Y_ref - Y_quant).mean(dim=0)
+                    extra_tensors["bias_correction"] = bias_adj.cpu()
+                    verbose(f"    - Phase 4: Residual Bias Calibration (bias correction norm: {bias_adj.norm().item():.6f})")
 
         self._cleanup_tensors(W_float32, W_rot, X_rot, Y_ref, dequantized_rotated, H)
 

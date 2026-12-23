@@ -188,6 +188,7 @@ def convert_to_fp8_scaled(
     converter_kwargs["target_format"] = target_format
     converter_kwargs["no_learned_rounding"] = no_learned_rounding
     converter_kwargs["device"] = device
+    converter_kwargs["low_memory"] = low_memory
 
     # Add ConvRot options to converter kwargs
     converter_kwargs["convrot"] = convrot
@@ -928,24 +929,66 @@ def convert_to_fp8_scaled(
                         retry_count = 0
                         max_retries = 10
 
+                        X_calib_dev = None
+                        W_orig_dev = None
+                        W_dequant_dev = None
+                        b_orig_dev = None
+                        weight_error = None
+                        output_error = None
+                        bias_correction = None
+                        b_new = None
+                        w_orig_c = None
+                        w_deq_c = None
+                        weight_error_c = None
+                        output_error_c = None
                         while True:
                             try:
                                 X_calib_dev = calib_data[:current_samples].to(device=device)
-                                W_orig_dev = original_tensor.to(device=device, dtype=COMPUTE_DTYPE)
-                                W_dequant_dev = dequant_w.to(device=device, dtype=COMPUTE_DTYPE)
-                                b_orig_dev = original_bias.to(device=device, dtype=COMPUTE_DTYPE)
-                                weight_error = W_orig_dev - W_dequant_dev
-                                output_error = X_calib_dev @ weight_error.T
-                                bias_correction = output_error.mean(dim=0)
-                                b_new = b_orig_dev - bias_correction
-                                new_tensors[bias_key] = b_new.to(device="cpu", dtype=original_bias.dtype)
+                                if low_memory and torch.device(device).type == "cuda":
+                                    out_features = original_tensor.shape[0]
+                                    row_chunk_sz = converter_kwargs.get("row_chunk_size")
+                                    if row_chunk_sz == 0:
+                                        row_chunk_sz = out_features
+                                    elif row_chunk_sz is None:
+                                        budget = converter_kwargs.get("chunk_budget")
+                                        if budget is None:
+                                            budget = 4 * 1024 * 1024
+                                        row_chunk_sz = out_features if budget <= 0 else max(1, budget // max(1, in_features))
+                                    bias_correction = torch.empty(out_features, device="cpu", dtype=COMPUTE_DTYPE)
+                                    for r0 in range(0, out_features, row_chunk_sz):
+                                        r1 = min(r0 + row_chunk_sz, out_features)
+                                        w_orig_c = original_tensor[r0:r1].to(device=device, dtype=COMPUTE_DTYPE)
+                                        w_deq_c = dequant_w[r0:r1].to(device=device, dtype=COMPUTE_DTYPE)
+                                        weight_error_c = w_orig_c - w_deq_c
+                                        output_error_c = X_calib_dev @ weight_error_c.T
+                                        bias_correction[r0:r1] = output_error_c.mean(dim=0).to(device="cpu")
+                                        w_orig_c = w_deq_c = weight_error_c = output_error_c = None
+                                    b_new = original_bias.to(device="cpu", dtype=COMPUTE_DTYPE) - bias_correction
+                                    new_tensors[bias_key] = b_new.to(dtype=original_bias.dtype)
+                                else:
+                                    W_orig_dev = original_tensor.to(device=device, dtype=COMPUTE_DTYPE)
+                                    W_dequant_dev = dequant_w.to(device=device, dtype=COMPUTE_DTYPE)
+                                    b_orig_dev = original_bias.to(device=device, dtype=COMPUTE_DTYPE)
+                                    weight_error = W_orig_dev - W_dequant_dev
+                                    output_error = X_calib_dev @ weight_error.T
+                                    bias_correction = output_error.mean(dim=0)
+                                    b_new = b_orig_dev - bias_correction
+                                    new_tensors[bias_key] = b_new.to(device="cpu", dtype=original_bias.dtype)
                                 print(
                                     f"    - Original bias mean : {original_bias.mean().item():.6f}\n    - Corrected bias mean: {new_tensors[bias_key].mean().item():.6f}"
                                 )
-                                del (
-                                    W_orig_dev, W_dequant_dev, X_calib_dev, b_orig_dev, weight_error, output_error,
-                                    bias_correction, b_new
-                                )
+                                X_calib_dev = None
+                                W_orig_dev = None
+                                W_dequant_dev = None
+                                b_orig_dev = None
+                                weight_error = None
+                                output_error = None
+                                bias_correction = None
+                                b_new = None
+                                w_orig_c = None
+                                w_deq_c = None
+                                weight_error_c = None
+                                output_error_c = None
                                 if device == "cuda":
                                     torch.cuda.empty_cache()
                                 break
@@ -954,15 +997,18 @@ def convert_to_fp8_scaled(
                                 if not is_oom:
                                     raise
 
-                                for var in [
-                                    "X_calib_dev", "W_orig_dev", "W_dequant_dev", "b_orig_dev", "weight_error", "output_error",
-                                    "bias_correction", "b_new"
-                                ]:
-                                    if var in locals():
-                                        try:
-                                            del locals()[var]
-                                        except KeyError:
-                                            pass
+                                X_calib_dev = None
+                                W_orig_dev = None
+                                W_dequant_dev = None
+                                b_orig_dev = None
+                                weight_error = None
+                                output_error = None
+                                bias_correction = None
+                                b_new = None
+                                w_orig_c = None
+                                w_deq_c = None
+                                weight_error_c = None
+                                output_error_c = None
                                 gc.collect()
                                 if device == "cuda":
                                     torch.cuda.empty_cache()
