@@ -18,7 +18,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from ..constants import COMPUTE_DTYPE, NORMALIZE_SCALES_ENABLED, SCALE_DTYPE, T5XXL_REMOVE_KEY_NAMES, W6A8_DEFAULT_CONVROT_GROUP_SIZE, W6A8_DEFAULT_GROUP_SIZE, W6A8_SCALE_REL_DTYPE, resolve_model_filter_patterns
+from ..constants import COMPUTE_DTYPE, DEFAULT_CHUNK_ELEM_BUDGET, NORMALIZE_SCALES_ENABLED, SCALE_DTYPE, T5XXL_REMOVE_KEY_NAMES, W6A8_DEFAULT_CONVROT_GROUP_SIZE, W6A8_DEFAULT_GROUP_SIZE, W6A8_SCALE_REL_DTYPE, resolve_model_filter_patterns
 from ..converters.w6a8_converter import W6A8Converter
 from ..utils.comfy_quant import create_comfy_quant_tensor
 from ..utils.convrot import resolve_w6a8_convrot_group_size
@@ -59,6 +59,10 @@ def convert_to_w6a8(
     # Layer config overrides
     layer_config: Optional[dict] = None,
     layer_config_fullmatch: bool = False,
+    # Memory-bounded optimization chunking
+    chunk_budget: Optional[int] = None,
+    row_chunk_size: Optional[int] = None,
+    chunk_empty_cache: bool = True,
     **kwargs,
 ):
     """
@@ -135,6 +139,7 @@ def convert_to_w6a8(
                     calibration_data_cache[in_features] = calib_tensor
     info("Simulated calibration data generated.\n")
 
+    resolved_chunk_budget = DEFAULT_CHUNK_ELEM_BUDGET if chunk_budget is None else chunk_budget
     converter = W6A8Converter(
         convrot=convrot,
         convrot_group_size=convrot_group_size,
@@ -146,6 +151,9 @@ def convert_to_w6a8(
         no_learned_rounding=simple,
         calib_scale=calib_scale,
         has_bias=True,
+        chunk_budget=resolved_chunk_budget,
+        row_chunk_size=row_chunk_size,
+        chunk_empty_cache=chunk_empty_cache,
         **kwargs,
     )
     int8_convrot64_converter = None
@@ -249,6 +257,9 @@ def convert_to_w6a8(
                     no_learned_rounding=simple,
                     device=target_device,
                     calib_scale=calib_scale,
+                    chunk_budget=resolved_chunk_budget,
+                    row_chunk_size=row_chunk_size,
+                    chunk_empty_cache=chunk_empty_cache,
                     **kwargs,
                 )
             info(

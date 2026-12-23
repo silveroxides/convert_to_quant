@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 import sys
+from typing import Optional
 
 import torch
 from safetensors import safe_open
@@ -21,6 +22,7 @@ from ..config.layer_config import (
     load_layer_config,
 )
 from ..constants import (
+    DEFAULT_CHUNK_ELEM_BUDGET,
     MODEL_FILTERS,
     TARGET_FP8_DTYPE,
 )
@@ -149,8 +151,8 @@ def get_parser() -> MultiHelpArgumentParser:
         help="Group size for ConvRot (must be power of 4: 4, 16, 64, 256, 1024). Default: 256"
     )
     parser.add_argument(
-        "--dynamic-convrot", "--dynamic_convrot", action="store_true", dest="dynamic_convrot",
-        help="Enable dynamic group-wise Hadamard rotation (ConvRot) for INT8 row-wise scaling (minimum 256 group size) based on each layer's max compatible group size."
+        "--dynamic-convrot", "--dynamic_convrot", action="store_true", dest="dynamic_convrot", help=
+        "Enable dynamic group-wise Hadamard rotation (ConvRot) for INT8 row-wise scaling (minimum 256 group size) based on each layer's max compatible group size."
     )
     parser.add_argument(
         "--nvfp4", action="store_true",
@@ -181,8 +183,7 @@ def get_parser() -> MultiHelpArgumentParser:
         help="Regex pattern for layers to exclude from quantization (keep original precision or use fallback)."
     )
     parser.add_argument(
-        "--output-dtype", "--output_dtype", type=str, default="bfloat16", dest="output_dtype",
-        choices=["bfloat16", "float16"],
+        "--output-dtype", "--output_dtype", type=str, default="bfloat16", dest="output_dtype", choices=["bfloat16", "float16"],
         help="Compute dtype recorded for quantized layers and output dtype for unquantized 2D weights."
     )
     parser.add_argument(
@@ -190,8 +191,8 @@ def get_parser() -> MultiHelpArgumentParser:
         help="Regex for unquantized 2D weight keys that must retain their source dtype."
     )
     parser.add_argument(
-        "--custom-type", "--custom_type", type=str, default=None, dest="custom_type", choices=["fp8", "int8", "mxfp8", "nvfp4", "int4", "w6a8"],
-        help="Quantization type for custom layer matches."
+        "--custom-type", "--custom_type", type=str, default=None, dest="custom_type",
+        choices=["fp8", "int8", "mxfp8", "nvfp4", "int4", "w6a8"], help="Quantization type for custom layer matches."
     )
     # Custom-type parameter overrides
     parser.add_argument(
@@ -539,16 +540,106 @@ In JSON, backslashes must be doubled (\\\\. for literal dot). See DEVELOPMENT.md
         help="Use streaming tensor loading to reduce RAM usage (recommended for models >50%% of available RAM)"
     )
 
+    # Row-chunked streaming & memory control (advanced)
+    parser.add_argument(
+        "--chunk-budget",
+        "--chunk_budget",
+        type=int,
+        default=None,
+        dest="chunk_budget",
+        help=(
+            "Max weights (rows * cols) processed per chunk to lower peak VRAM on large 2D layers; "
+            f"smaller uses less VRAM, 0 processes the whole layer at once (default: {DEFAULT_CHUNK_ELEM_BUDGET})."
+        ),
+    )
+    parser.add_argument(
+        "--row-chunk-size",
+        "--row_chunk_size",
+        type=int,
+        default=None,
+        dest="row_chunk_size",
+        help=(
+            "Fixed number of rows per chunk (overrides --chunk-budget; must be > 0). "
+            "Lower uses less VRAM; rounded down to the format's block alignment when needed."
+        ),
+    )
+    parser.add_argument(
+        "--no-row-chunking",
+        "--no_row_chunking",
+        action="store_true",
+        dest="no_row_chunking",
+        help=(
+            "Turn off row chunking and process each full weight matrix at once. "
+            "Fastest when VRAM is plentiful; cannot be combined with --chunk-budget > 0 or --row-chunk-size."
+        ),
+    )
+    parser.add_argument(
+        "--no-chunk-empty-cache",
+        "--no_chunk_empty_cache",
+        action="store_true",
+        dest="no_chunk_empty_cache",
+        help=(
+            "Skip clearing the CUDA cache between row chunks. "
+            "Usually faster, but may raise peak VRAM on tight GPUs; OOM recovery still clears the cache."
+        ),
+    )
+
+    # OOM recovery options for LearnedRoundingConverter FP8/INT8 paths (advanced)
+    parser.add_argument(
+        "--oom-cpu-fallback",
+        "--oom_cpu_fallback",
+        action="store_true",
+        dest="oom_cpu_fallback",
+        help=(
+            "If CUDA runs out of memory even after retries, retry that layer on --oom-fallback-device "
+            "instead of aborting (FP8/INT8 learned-rounding paths only; off by default)."
+        ),
+    )
+    parser.add_argument(
+        "--oom-fallback-device",
+        "--oom_fallback_device",
+        type=str,
+        default="cpu",
+        dest="oom_fallback_device",
+        help=(
+            "Device to move a layer to when --oom-cpu-fallback triggers (e.g. cpu); "
+            "non-default values require --oom-cpu-fallback."
+        ),
+    )
+    parser.add_argument(
+        "--oom-fallback-simple",
+        "--oom_fallback_simple",
+        action="store_true",
+        dest="oom_fallback_simple",
+        help=(
+            "Switch the OOM fallback retry to fast simple rounding instead of learned rounding "
+            "so CPU fallback stays fast. Requires --oom-cpu-fallback."
+        ),
+    )
+    parser.add_argument(
+        "--oom-max-attempts",
+        "--oom_max_attempts",
+        type=int,
+        default=10,
+        dest="oom_max_attempts",
+        help=(
+            "Number of OOM retry attempts (shrinking SVD/calibration params each try) before failing "
+            "or falling back in FP8/INT8 learned-rounding paths (must be >= 1)."
+        ),
+    )
+
     return parser
 
 
-def run_conversion(args):
+def run_conversion(args, parser: Optional[argparse.ArgumentParser] = None):
     """Run the conversion process with the provided arguments."""
+    if parser is None:
+        parser = get_parser()
+
     # Apply default block_size=128 when block scaling mode is active and no explicit value given
     if args.block_size is None:
-        needs_block = (args.int8 and getattr(args, "scaling_mode", "tensor") != "tensor") or getattr(
-            args, "scaling_mode", "tensor"
-        ) in ("block", "block2d", "block3d")
+        needs_block = (args.int8 and getattr(args, "scaling_mode", "tensor")
+                       != "tensor") or getattr(args, "scaling_mode", "tensor") in ("block", "block2d", "block3d")
         if needs_block:
             args.block_size = 128
 
@@ -560,6 +651,38 @@ def run_conversion(args):
 
     # Initialize logging framework with user's verbosity preference
     setup_logging(args.verbose)
+
+    # Extract and validate row-chunking and OOM recovery flags before any early returns
+    chunk_budget = getattr(args, "chunk_budget", None)
+    row_chunk_size = getattr(args, "row_chunk_size", None)
+    no_row_chunking = getattr(args, "no_row_chunking", False)
+    no_chunk_empty_cache = getattr(args, "no_chunk_empty_cache", False)
+    oom_cpu_fallback = getattr(args, "oom_cpu_fallback", False)
+    oom_fallback_device = getattr(args, "oom_fallback_device", "cpu")
+    oom_fallback_simple = getattr(args, "oom_fallback_simple", False)
+    oom_max_attempts = getattr(args, "oom_max_attempts", 10)
+
+    if chunk_budget is not None and chunk_budget < 0:
+        parser.error("--chunk-budget must be >= 0 (0 disables row chunking).")
+    if row_chunk_size is not None and row_chunk_size <= 0:
+        parser.error("--row-chunk-size must be > 0 (use --no-row-chunking or --chunk-budget 0 to disable).")
+    if oom_max_attempts < 1:
+        parser.error("--oom-max-attempts must be >= 1.")
+    if no_row_chunking and ((chunk_budget is not None and chunk_budget > 0) or row_chunk_size is not None):
+        parser.error("--no-row-chunking cannot be combined with --chunk-budget > 0 or --row-chunk-size.")
+    if (oom_fallback_simple or oom_fallback_device != "cpu") and not oom_cpu_fallback:
+        parser.error("--oom-fallback-simple and --oom-fallback-device require --oom-cpu-fallback.")
+    if oom_cpu_fallback:
+        try:
+            torch.device(oom_fallback_device)
+        except (RuntimeError, ValueError, TypeError):
+            parser.error(f"Invalid --oom-fallback-device: {oom_fallback_device!r}")
+
+    resolved_chunk_budget = (
+        0 if no_row_chunking else (chunk_budget if chunk_budget is not None else DEFAULT_CHUNK_ELEM_BUDGET)
+    )
+    resolved_row_chunk_size = None if no_row_chunking else row_chunk_size
+    resolved_chunk_empty_cache = not no_chunk_empty_cache
 
     # Set global scale normalization flag from CLI
     global NORMALIZE_SCALES_ENABLED
@@ -725,6 +848,10 @@ def run_conversion(args):
                 lora_depth=args.lora_depth,
                 lora_ar_threshold=args.lora_ar_threshold,
                 lora_output=args.lora_output,
+                # Row-chunked streaming
+                chunk_budget=resolved_chunk_budget,
+                row_chunk_size=resolved_row_chunk_size,
+                chunk_empty_cache=resolved_chunk_empty_cache,
             )
             return
 
@@ -838,6 +965,10 @@ def run_conversion(args):
                 lora_depth=args.lora_depth,
                 lora_ar_threshold=args.lora_ar_threshold,
                 lora_output=args.lora_output,
+                # Row-chunked streaming
+                chunk_budget=resolved_chunk_budget,
+                row_chunk_size=resolved_row_chunk_size,
+                chunk_empty_cache=resolved_chunk_empty_cache,
             )
             return
 
@@ -911,6 +1042,9 @@ def run_conversion(args):
                 early_stop_loss=args.early_stop_loss,
                 early_stop_lr=args.early_stop_lr,
                 early_stop_stall=args.early_stop_stall,
+                chunk_budget=resolved_chunk_budget,
+                row_chunk_size=resolved_row_chunk_size,
+                chunk_empty_cache=resolved_chunk_empty_cache,
             )
             return
 
@@ -986,6 +1120,9 @@ def run_conversion(args):
                 early_stop_loss=args.early_stop_loss,
                 early_stop_lr=args.early_stop_lr,
                 early_stop_stall=args.early_stop_stall,
+                chunk_budget=resolved_chunk_budget,
+                row_chunk_size=resolved_row_chunk_size,
+                chunk_empty_cache=resolved_chunk_empty_cache,
             )
             return
 
@@ -1285,13 +1422,21 @@ def run_conversion(args):
         lora_depth=args.lora_depth,
         lora_ar_threshold=args.lora_ar_threshold,
         lora_output=args.lora_output,
+        # Row-chunked streaming & OOM recovery
+        chunk_budget=resolved_chunk_budget,
+        row_chunk_size=resolved_row_chunk_size,
+        chunk_empty_cache=resolved_chunk_empty_cache,
+        oom_cpu_fallback=oom_cpu_fallback,
+        oom_fallback_device=oom_fallback_device,
+        oom_fallback_simple=oom_fallback_simple,
+        oom_max_attempts=oom_max_attempts,
     )
 
 
 def main():
     parser = get_parser()
     args = parser.parse_args()
-    run_conversion(args)
+    run_conversion(args, parser=parser)
 
 
 if __name__ == "__main__":

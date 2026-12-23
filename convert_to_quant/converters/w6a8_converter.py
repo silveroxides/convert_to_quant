@@ -105,9 +105,7 @@ class W6A8Converter(BaseLearnedConverter):
         )
         effective_group_size = block_size if block_size is not None else group_size
         if effective_group_size < 16 or effective_group_size % 16 != 0:
-            raise ValueError(
-                f"W6A8 requires group_size >= 16 and divisible by 16, got {effective_group_size}"
-            )
+            raise ValueError(f"W6A8 requires group_size >= 16 and divisible by 16, got {effective_group_size}")
         if convrot_group_size != W6A8_DEFAULT_CONVROT_GROUP_SIZE:
             raise ValueError(
                 f"W6A8 ConvRot requires convrot_group_size={W6A8_DEFAULT_CONVROT_GROUP_SIZE} "
@@ -134,8 +132,8 @@ class W6A8Converter(BaseLearnedConverter):
     def _effective_scale(self, s_rel: torch.Tensor, s_channel: torch.Tensor) -> torch.Tensor:
         """Compute full float32 elementwise effective scale [N, K] = s_rel * s_channel."""
         return (
-            s_rel.to(device=self.device, dtype=COMPUTE_DTYPE).repeat_interleave(self.group_size, dim=1)
-            * s_channel.to(device=self.device, dtype=COMPUTE_DTYPE).unsqueeze(1)
+            s_rel.to(device=self.device, dtype=COMPUTE_DTYPE).repeat_interleave(self.group_size, dim=1) *
+            s_channel.to(device=self.device, dtype=COMPUTE_DTYPE).unsqueeze(1)
         )
 
     def _optimize_w6a8_adaround(
@@ -421,7 +419,9 @@ class W6A8Converter(BaseLearnedConverter):
         # Apply group-wise Hadamard rotation
         H = build_hadamard(layer_convrot_gs, device=self.device, dtype=COMPUTE_DTYPE)
         W_rot = rotate_weight(W_float32, H, layer_convrot_gs)
-        verbose(f"    - Applied ConvRot Hadamard rotation (convrot_groupsize={layer_convrot_gs}, group_size={self.group_size}).")
+        verbose(
+            f"    - Applied ConvRot Hadamard rotation (convrot_groupsize={layer_convrot_gs}, group_size={self.group_size})."
+        )
 
         # Prepare calibration activations if provided
         X_rot = None
@@ -440,7 +440,10 @@ class W6A8Converter(BaseLearnedConverter):
         # Baseline quantization (simple 2-pass ALS + grid-aware scale search)
         chunk_rows = self._compute_chunk_rows(rows, K, step=1)
         if chunk_rows < rows:
-            verbose(f"    - Processing W6A8 quantization in row chunks of {chunk_rows}/{rows} (budget={self.chunk_budget})...")
+            chunk_desc = (
+                f"row_chunk_size={self.row_chunk_size}" if self.row_chunk_size is not None else f"budget={self.chunk_budget}"
+            )
+            verbose(f"    - Processing W6A8 quantization in row chunks of {chunk_rows}/{rows} ({chunk_desc})...")
             unsigned_codes = torch.empty((rows, K), dtype=torch.int32, device=self.device)
             s_rel = torch.empty((rows, K // self.group_size), dtype=self.scale_dtype, device=self.device)
             s_channel = torch.empty(rows, dtype=torch.float32, device=self.device)
@@ -456,8 +459,7 @@ class W6A8Converter(BaseLearnedConverter):
                 s_rel[r0:r1] = s_rel_chunk
                 s_channel[r0:r1] = s_ch_chunk
                 del u_chunk, s_rel_chunk, s_ch_chunk
-            if self.device == "cuda" and torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            self._maybe_empty_cache()
         else:
             unsigned_codes, s_rel, s_channel = quantize_w6a8_grouped(
                 W_rot,
@@ -496,8 +498,7 @@ class W6A8Converter(BaseLearnedConverter):
                         )
                         unsigned_codes[r0:r1] = u_chunk
                         del u_chunk
-                    if self.device == "cuda" and torch.cuda.is_available():
-                        torch.cuda.empty_cache()
+                    self._maybe_empty_cache()
                 else:
                     unsigned_codes, _, _ = quantize_w6a8_grouped(
                         W_rot,
@@ -538,9 +539,7 @@ class W6A8Converter(BaseLearnedConverter):
                 Y_quant = X_rot @ dequantized_rotated.T
                 bias_adj = (Y_ref - Y_quant).mean(dim=0)
                 extra_tensors["bias_correction"] = bias_adj.cpu()
-                verbose(
-                    f"    - Phase 4: Residual Bias Calibration (bias correction norm: {bias_adj.norm().item():.6f})"
-                )
+                verbose(f"    - Phase 4: Residual Bias Calibration (bias correction norm: {bias_adj.norm().item():.6f})")
 
         self._cleanup_tensors(W_float32, W_rot, X_rot, Y_ref, dequantized_rotated, H)
 

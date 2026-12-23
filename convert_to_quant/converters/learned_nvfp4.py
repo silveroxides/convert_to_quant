@@ -162,15 +162,16 @@ class LearnedNVFP4Converter(BaseLearnedConverter):
             # Simple quantization without optimization
             chunk_rows = self._compute_chunk_rows(M, N, step=self.block_size)
             if chunk_rows < M:
-                verbose(f"    - Processing NVFP4 quantization in row chunks of {chunk_rows}/{M} (budget={self.chunk_budget})...")
+                chunk_desc = (
+                    f"row_chunk_size={self.row_chunk_size}"
+                    if self.row_chunk_size is not None else f"budget={self.chunk_budget}"
+                )
+                verbose(f"    - Processing NVFP4 quantization in row chunks of {chunk_rows}/{M} ({chunk_desc})...")
                 qdata = torch.empty((M, N), dtype=torch.uint8, device=self.device)
                 for r0 in range(0, M, chunk_rows):
                     r1 = min(r0 + chunk_rows, M)
-                    qdata[r0:r1] = self._simple_quantize(
-                        W_float32[r0:r1], total_scale_safe[r0:r1], zero_scale_mask[r0:r1]
-                    )
-                if self.device == "cuda" and torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                    qdata[r0:r1] = self._simple_quantize(W_float32[r0:r1], total_scale_safe[r0:r1], zero_scale_mask[r0:r1])
+                self._maybe_empty_cache()
             else:
                 qdata = self._simple_quantize(W_float32, total_scale_safe, zero_scale_mask)
             final_total_scale = total_scale
@@ -197,8 +198,7 @@ class LearnedNVFP4Converter(BaseLearnedConverter):
         # Cleanup
         del W_float32
         gc.collect()
-        if self.device == "cuda":
-            torch.cuda.empty_cache()
+        self._maybe_empty_cache()
 
         # Error Correction LoRA extraction
         extra_tensors = {}

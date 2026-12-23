@@ -1,6 +1,12 @@
+import argparse
 import ast
 import os
 import sys
+
+import pytest
+
+from convert_to_quant.cli.argument_parser import ADVANCED_ARGS
+from convert_to_quant.cli.main import get_parser, run_conversion
 
 
 def get_arg_dests(parser_path):
@@ -97,3 +103,139 @@ def analyze():
 
 if __name__ == "__main__":
     analyze()
+
+CHUNK_OOM_DESTS = {
+    "chunk_budget",
+    "row_chunk_size",
+    "no_row_chunking",
+    "no_chunk_empty_cache",
+    "oom_cpu_fallback",
+    "oom_fallback_device",
+    "oom_fallback_simple",
+    "oom_max_attempts",
+}
+
+
+def test_chunk_and_oom_flags_parsing_kebab_and_snake():
+    parser = get_parser()
+
+    defaults = parser.parse_args(["-i", "model.safetensors"])
+    assert defaults.chunk_budget is None
+    assert defaults.row_chunk_size is None
+    assert defaults.no_row_chunking is False
+    assert defaults.no_chunk_empty_cache is False
+    assert defaults.oom_cpu_fallback is False
+    assert defaults.oom_fallback_device == "cpu"
+    assert defaults.oom_fallback_simple is False
+    assert defaults.oom_max_attempts == 10
+
+    kebab = parser.parse_args(
+        [
+            "-i",
+            "model.safetensors",
+            "--chunk-budget",
+            "4096",
+            "--row-chunk-size",
+            "64",
+            "--no-row-chunking",
+            "--no-chunk-empty-cache",
+            "--oom-cpu-fallback",
+            "--oom-fallback-device",
+            "cpu:0",
+            "--oom-fallback-simple",
+            "--oom-max-attempts",
+            "4",
+        ]
+    )
+    snake = parser.parse_args(
+        [
+            "-i",
+            "model.safetensors",
+            "--chunk_budget",
+            "4096",
+            "--row_chunk_size",
+            "64",
+            "--no_row_chunking",
+            "--no_chunk_empty_cache",
+            "--oom_cpu_fallback",
+            "--oom_fallback_device",
+            "cpu:0",
+            "--oom_fallback_simple",
+            "--oom_max_attempts",
+            "4",
+        ]
+    )
+
+    for parsed in (kebab, snake):
+        assert parsed.chunk_budget == 4096
+        assert parsed.row_chunk_size == 64
+        assert parsed.no_row_chunking is True
+        assert parsed.no_chunk_empty_cache is True
+        assert parsed.oom_cpu_fallback is True
+        assert parsed.oom_fallback_device == "cpu:0"
+        assert parsed.oom_fallback_simple is True
+        assert parsed.oom_max_attempts == 4
+
+
+def test_chunk_and_oom_flags_in_advanced_help(capsys):
+    assert CHUNK_OOM_DESTS.issubset(ADVANCED_ARGS)
+
+    parser = get_parser()
+    standard_help = parser.format_help()
+    expected_flags = [
+        "--chunk-budget",
+        "--row-chunk-size",
+        "--no-row-chunking",
+        "--no-chunk-empty-cache",
+        "--oom-cpu-fallback",
+        "--oom-fallback-device",
+        "--oom-fallback-simple",
+        "--oom-max-attempts",
+    ]
+    for flag in expected_flags:
+        assert flag not in standard_help
+
+    with pytest.raises(SystemExit) as exc_info:
+        parser.parse_args(["--help-advanced"])
+    assert exc_info.value.code == 0
+
+    adv_out = capsys.readouterr().out
+    for flag in expected_flags:
+        assert flag in adv_out
+
+
+@pytest.mark.parametrize(
+    "cli_args",
+    [
+        ["--chunk-budget", "-1"],
+        ["--row-chunk-size", "0"],
+        ["--row-chunk-size", "-8"],
+        ["--oom-max-attempts", "0"],
+        ["--no-row-chunking", "--chunk-budget", "1024"],
+        ["--no-row-chunking", "--row-chunk-size", "32"],
+        ["--oom-fallback-simple"],
+        ["--oom-fallback-device", "cpu:0"],
+        ["--oom-cpu-fallback", "--oom-fallback-device", "invalid_device:0"],
+    ],
+)
+def test_chunk_and_oom_validation_errors(cli_args):
+    parser = get_parser()
+    args = parser.parse_args(["-i", "model.safetensors", *cli_args])
+    with pytest.raises(SystemExit) as exc_info:
+        run_conversion(args, parser)
+    assert exc_info.value.code == 2
+
+
+def test_run_conversion_minimal_namespace_compatibility():
+    parser = get_parser()
+    minimal_ns = argparse.Namespace(
+        block_size=None,
+        int8=False,
+        custom_type=None,
+        fallback=None,
+        verbose="NORMAL",
+        chunk_budget=-1,
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        run_conversion(minimal_ns, parser)
+    assert exc_info.value.code == 2

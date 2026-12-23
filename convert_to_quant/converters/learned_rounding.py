@@ -669,13 +669,14 @@ class LearnedRoundingConverter(BaseLearnedConverter):
 
         # 1. Initialize State
         attempt = 1
-        max_attempts = 10
+        max_attempts = self.oom_max_attempts
         orig_top_p = self.top_p
         orig_max_k = self.max_k
         orig_min_k = self.min_k
         orig_device = self.device
-        cpu_fallback_used = False
-        self.calib_scale = 1.0
+        orig_calib_scale = self.calib_scale
+        orig_no_learned_rounding = self.no_learned_rounding
+        oom_fallback_used = False
 
         try:
             while True:
@@ -787,8 +788,7 @@ class LearnedRoundingConverter(BaseLearnedConverter):
                         pass
 
                     gc.collect()
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
+                    self._maybe_empty_cache(force=True)
 
                     # Shrink Parameters
                     self.top_p *= 0.7
@@ -802,19 +802,30 @@ class LearnedRoundingConverter(BaseLearnedConverter):
 
                     # Check for fatal failure (too many attempts or params reached floor)
                     if attempt >= max_attempts or (self.max_k < 1 and self.min_k < 1 and self.top_p < 1e-4):
-                        if self.target_format == "int8" and self.device == "cuda" and not cpu_fallback_used:
-                            cpu_fallback_used = True
-                            self.device = "cpu"
+                        if oom_fallback_used:
+                            verbose(f"    - [OOM Error] OOM persisted on fallback device '{self.device}'. Re-raising OOM.")
+                            raise e
+                        elif self.oom_cpu_fallback and self._is_cuda_device(
+                            self.device
+                        ) and not self._devices_equal(self.device, self.oom_fallback_device):
+                            oom_fallback_used = True
+                            self.device = self.oom_fallback_device
+                            attempt = 1
                             self.top_p = orig_top_p
                             self.max_k = orig_max_k
                             self.min_k = orig_min_k
-                            self.calib_scale = 1.0
-                            verbose("    - [OOM Fallback] GPU OOM persisted for INT8 layer; retrying this layer on CPU.")
+                            self.calib_scale = orig_calib_scale
+                            if self.oom_fallback_simple:
+                                self.no_learned_rounding = True
+                            verbose(
+                                f"    - [OOM Fallback] GPU OOM persisted for {self.target_format.upper()} layer; retrying on '{self.oom_fallback_device}' (simple={self.no_learned_rounding})."
+                            )
                             continue
-                        verbose(
-                            f"    - [OOM Error] OOM mitigation failed (attempt {attempt}/{max_attempts}, max_k: {self.max_k}). Re-raising OOM."
-                        )
-                        raise e
+                        else:
+                            verbose(
+                                f"    - [OOM Error] OOM mitigation failed (attempt {attempt}/{max_attempts}, max_k: {self.max_k}). Re-raising OOM."
+                            )
+                            raise e
 
                     attempt += 1
 
@@ -824,7 +835,8 @@ class LearnedRoundingConverter(BaseLearnedConverter):
             self.top_p = orig_top_p
             self.max_k = orig_max_k
             self.min_k = orig_min_k
-            self.calib_scale = 1.0
+            self.calib_scale = orig_calib_scale
+            self.no_learned_rounding = orig_no_learned_rounding
 
     def _convert_int8(self, W_float32: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
@@ -850,9 +862,10 @@ class LearnedRoundingConverter(BaseLearnedConverter):
         dequantized_weight = None
 
         if chunk_rows < M:
-            verbose(
-                f"    - Processing INT8 blockwise quantization in row chunks of {chunk_rows}/{M} (budget={self.chunk_budget})..."
+            chunk_info = (
+                f"row_chunk_size={self.row_chunk_size}" if self.row_chunk_size is not None else f"budget={self.chunk_budget}"
             )
+            verbose(f"    - Processing INT8 blockwise quantization in row chunks of {chunk_rows}/{M} ({chunk_info})...")
             qdata = torch.empty((M, N), dtype=torch.int8, device=self.device)
             scale = torch.empty((M // self.block_size, N // self.block_size), dtype=torch.float32, device=self.device)
             if not run_learned:
@@ -870,8 +883,7 @@ class LearnedRoundingConverter(BaseLearnedConverter):
                         qc, sc, self.block_size, is_weight=True, orig_dtype=COMPUTE_DTYPE
                     )
                 del qc, lp, sc
-            if self.device == "cuda" and torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            self._maybe_empty_cache()
         else:
             qdata, layout_params = BlockWiseINT8Layout.quantize(W_float32, block_size=self.block_size, is_weight=True)
             scale = layout_params["scale"]  # Shape: (M//block_size, N//block_size)
@@ -893,8 +905,7 @@ class LearnedRoundingConverter(BaseLearnedConverter):
                     dequantized_weight[r0:r1] = BlockWiseINT8Layout.dequantize(
                         qdata[r0:r1], scale[b0:b1], self.block_size, is_weight=True, orig_dtype=COMPUTE_DTYPE
                     )
-                if self.device == "cuda" and torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                self._maybe_empty_cache()
             else:
                 dequantized_weight = BlockWiseINT8Layout.dequantize(
                     qdata, scale, self.block_size, is_weight=True, orig_dtype=COMPUTE_DTYPE
@@ -903,8 +914,7 @@ class LearnedRoundingConverter(BaseLearnedConverter):
         # Clean up
         del W_float32
         gc.collect()
-        if self.device == "cuda":
-            torch.cuda.empty_cache()
+        self._maybe_empty_cache()
 
         return (qdata, scale.to(device=self.device, dtype=SCALE_DTYPE), dequantized_weight)
 
@@ -922,6 +932,9 @@ class LearnedRoundingConverter(BaseLearnedConverter):
         M, N = W_float32.shape
         chunk_rows = self._compute_chunk_rows(M, N, step=1)
         use_chunking = chunk_rows < M
+        chunk_info = (
+            f"row_chunk_size={self.row_chunk_size}" if self.row_chunk_size is not None else f"budget={self.chunk_budget}"
+        )
 
         # Apply ConvRot if enabled and we're doing row-wise quantization
         convrot_applied = False
@@ -940,17 +953,14 @@ class LearnedRoundingConverter(BaseLearnedConverter):
                 try:
                     H = build_hadamard(layer_group_size, device=self.device, dtype=COMPUTE_DTYPE)
                     if use_chunking:
-                        verbose(
-                            f"    - Processing INT8 ConvRot rotation in row chunks of {chunk_rows}/{M} (budget={self.chunk_budget})..."
-                        )
+                        verbose(f"    - Processing INT8 ConvRot rotation in row chunks of {chunk_rows}/{M} ({chunk_info})...")
                         W_rot = torch.empty_like(W_float32)
                         for r0 in range(0, M, chunk_rows):
                             r1 = min(r0 + chunk_rows, M)
                             W_rot[r0:r1] = rotate_weight(W_float32[r0:r1], H, layer_group_size)
                         W_float32 = W_rot
                         del W_rot
-                        if self.device == "cuda" and torch.cuda.is_available():
-                            torch.cuda.empty_cache()
+                        self._maybe_empty_cache()
                     else:
                         W_float32 = rotate_weight(W_float32, H, layer_group_size)
                     verbose(f"    - Applied ConvRot Hadamard rotation (group_size={layer_group_size}).")
@@ -977,9 +987,7 @@ class LearnedRoundingConverter(BaseLearnedConverter):
         # We need to manually handle tensor-wise vs row-wise if auto-quantizing
         if self.scaling_mode == "tensor":
             if use_chunking:
-                verbose(
-                    f"    - Processing INT8 tensorwise quantization in row chunks of {chunk_rows}/{M} (budget={self.chunk_budget})..."
-                )
+                verbose(f"    - Processing INT8 tensorwise quantization in row chunks of {chunk_rows}/{M} ({chunk_info})...")
                 w_max = torch.zeros((), dtype=W_float32.dtype, device=W_float32.device)
                 for r0 in range(0, M, chunk_rows):
                     r1 = min(r0 + chunk_rows, M)
@@ -991,8 +999,7 @@ class LearnedRoundingConverter(BaseLearnedConverter):
                     qc, _ = TensorWiseINT8Layout.quantize(W_float32[r0:r1], scale=dequant_scale, is_weight=True)
                     qdata[r0:r1] = qc
                     del qc
-                if self.device == "cuda" and torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                self._maybe_empty_cache()
                 scale = dequant_scale
             else:
                 # Global scale
@@ -1004,9 +1011,7 @@ class LearnedRoundingConverter(BaseLearnedConverter):
         else:
             # Row-wise (default for TensorWiseINT8Layout if is_weight=True)
             if use_chunking:
-                verbose(
-                    f"    - Processing INT8 rowwise quantization in row chunks of {chunk_rows}/{M} (budget={self.chunk_budget})..."
-                )
+                verbose(f"    - Processing INT8 rowwise quantization in row chunks of {chunk_rows}/{M} ({chunk_info})...")
                 qdata = torch.empty((M, N), dtype=torch.int8, device=self.device)
                 scale = None
                 for r0 in range(0, M, chunk_rows):
@@ -1022,8 +1027,7 @@ class LearnedRoundingConverter(BaseLearnedConverter):
                     qdata[r0:r1] = qc
                     scale[r0:r1] = sc
                     del qc, sc
-                if self.device == "cuda" and torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                self._maybe_empty_cache()
             else:
                 if target_convrot_applied and self.no_learned_rounding:
                     qdata, scale = _quantize_convrot_int8_rowwise(W_float32)
@@ -1052,8 +1056,7 @@ class LearnedRoundingConverter(BaseLearnedConverter):
                     # Clean up Pass 1 intermediate tensors immediately to prevent VRAM accumulation
                     del dequant_opt, row_max_opt, scale_opt
                     gc.collect()
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
+                    self._maybe_empty_cache()
 
                     verbose("    - Scale Optimization: DUALROUND (Pass 2)")
                     qdata, scale = self._optimize_int8_adaround(W_float32, qdata, scale, X_rot, Y_ref)
@@ -1069,8 +1072,7 @@ class LearnedRoundingConverter(BaseLearnedConverter):
                 r1 = min(r0 + chunk_rows, M)
                 s_chunk = scale if self.scaling_mode == "tensor" else scale[r0:r1]
                 dequantized_weight[r0:r1] = TensorWiseINT8Layout.dequantize(qdata[r0:r1], s_chunk, orig_dtype=COMPUTE_DTYPE)
-            if self.device == "cuda" and torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            self._maybe_empty_cache()
         else:
             dequantized_weight = TensorWiseINT8Layout.dequantize(qdata, scale, orig_dtype=COMPUTE_DTYPE)
 
@@ -2071,8 +2073,7 @@ class LearnedRoundingConverter(BaseLearnedConverter):
                 dequantized_weight_tensor = W_f8.to(self.device, dtype=COMPUTE_DTYPE) / scale
             del W_float32, scale, compact_scale
             gc.collect()
-            if self.device == "cuda":
-                torch.cuda.empty_cache()
+            self._maybe_empty_cache()
             return W_f8, dequant_scale, dequantized_weight_tensor
 
         # Use inherited SVD computation
@@ -2103,8 +2104,7 @@ class LearnedRoundingConverter(BaseLearnedConverter):
             dequantized_weight_tensor = W_f8.to(self.device, dtype=COMPUTE_DTYPE) / scale
         del W_float32, scale, U_k, Vh_k, final_tensor_scaled, compact_scale
         gc.collect()
-        if self.device == "cuda":
-            torch.cuda.empty_cache()
+        self._maybe_empty_cache()
 
         return (W_f8, dequant_scale.to(device=self.device, dtype=SCALE_DTYPE), dequantized_weight_tensor)
 
@@ -2132,8 +2132,7 @@ class LearnedRoundingConverter(BaseLearnedConverter):
 
             del W_float32
             gc.collect()
-            if self.device == "cuda":
-                torch.cuda.empty_cache()
+            self._maybe_empty_cache()
 
             return (W_f8, dequant_scale.to(device=self.device, dtype=SCALE_DTYPE), dequantized)
 
@@ -2204,8 +2203,7 @@ class LearnedRoundingConverter(BaseLearnedConverter):
 
             del W_float32, W_blocked
             gc.collect()
-            if self.device == "cuda":
-                torch.cuda.empty_cache()
+            self._maybe_empty_cache()
 
             return (W_f8, dequant_scale.to(device=self.device, dtype=SCALE_DTYPE), dequantized)
 

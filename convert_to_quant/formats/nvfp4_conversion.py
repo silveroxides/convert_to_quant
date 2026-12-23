@@ -15,7 +15,7 @@ from typing import Dict, Optional
 import torch
 from safetensors.torch import save_file
 
-from ..constants import AVOID_KEY_NAMES, COMPUTE_DTYPE, FP4_BLOCK_SIZE, NORMALIZE_SCALES_ENABLED, resolve_model_filter_patterns
+from ..constants import AVOID_KEY_NAMES, COMPUTE_DTYPE, DEFAULT_CHUNK_ELEM_BUDGET, FP4_BLOCK_SIZE, NORMALIZE_SCALES_ENABLED, resolve_model_filter_patterns
 from ..converters.learned_nvfp4 import LearnedNVFP4Converter
 from ..converters.nvfp4_converter import NVFP4Converter
 from ..utils.comfy_quant import should_skip_layer_for_performance
@@ -82,6 +82,10 @@ def convert_to_nvfp4(
     lora_output: Optional[str] = None,
     output_dtype: str = "bfloat16",
     preserve_layers: Optional[str] = None,
+    # Memory-bounded optimization chunking
+    chunk_budget: Optional[int] = None,
+    row_chunk_size: Optional[int] = None,
+    chunk_empty_cache: bool = True,
 ) -> None:
     """
     Convert safetensors model to NVFP4 (FP4 E2M1) quantized format.
@@ -134,6 +138,7 @@ def convert_to_nvfp4(
         use_learned = False
         info("NVFP4 Simple mode (no learned rounding optimization)")
     else:
+        resolved_chunk_budget = DEFAULT_CHUNK_ELEM_BUDGET if chunk_budget is None else chunk_budget
         converter = LearnedNVFP4Converter(
             optimizer=optimizer,
             num_iter=num_iter,
@@ -167,6 +172,10 @@ def convert_to_nvfp4(
             lora_target=lora_target,
             lora_depth=lora_depth,
             lora_ar_threshold=lora_ar_threshold,
+            # Chunking options
+            chunk_budget=resolved_chunk_budget,
+            row_chunk_size=row_chunk_size,
+            chunk_empty_cache=chunk_empty_cache,
         )
         use_learned = True
 

@@ -13,7 +13,7 @@ from typing import Dict, Optional
 import torch
 from safetensors.torch import save_file
 
-from ..constants import COMPUTE_DTYPE, SCALE_DTYPE, resolve_model_filter_patterns
+from ..constants import COMPUTE_DTYPE, DEFAULT_CHUNK_ELEM_BUDGET, SCALE_DTYPE, resolve_model_filter_patterns
 from ..converters.int4_converter import INT4Converter
 from ..utils.comfy_quant import create_comfy_quant_tensor
 from ..utils.logging import error, info, log_debug, minimal
@@ -48,6 +48,10 @@ def convert_to_int4(
     # Layer config overrides
     layer_config: Optional[dict] = None,
     layer_config_fullmatch: bool = False,
+    # Memory-bounded optimization chunking
+    chunk_budget: Optional[int] = None,
+    row_chunk_size: Optional[int] = None,
+    chunk_empty_cache: bool = True,
     **kwargs,
 ):
     """
@@ -100,6 +104,7 @@ def convert_to_int4(
                 )
                 calibration_data_cache[in_features] = calib_tensor
 
+    resolved_chunk_budget = DEFAULT_CHUNK_ELEM_BUDGET if chunk_budget is None else chunk_budget
     converter = INT4Converter(
         convrot=convrot,
         convrot_group_size=convrot_group_size,
@@ -108,6 +113,9 @@ def convert_to_int4(
         no_learned_rounding=simple,
         calib_scale=calib_scale,
         has_bias=True,
+        chunk_budget=resolved_chunk_budget,
+        row_chunk_size=row_chunk_size,
+        chunk_empty_cache=chunk_empty_cache,
         **kwargs,
     )
 

@@ -345,9 +345,7 @@ class INT4Converter(BaseLearnedConverter):
 
             # Early stopping conditions
             if (
-                best_loss <= self.early_stop_loss
-                or curr_lr <= self.early_stop_lr
-                or worse_loss_counter > self.early_stop_stall
+                best_loss <= self.early_stop_loss or curr_lr <= self.early_stop_lr or worse_loss_counter > self.early_stop_stall
             ):
                 if curr_lr <= self.early_stop_lr:
                     info("\n      - Learning rate bottomed out. Stopping early.")
@@ -364,10 +362,7 @@ class INT4Converter(BaseLearnedConverter):
             final_h_V = torch.sigmoid(best_V)
             final_round_up = (final_h_V >= 0.5).to(COMPUTE_DTYPE)
             final_qdata = (
-                (W_floor + final_round_up)
-                .clamp(-INT4_SYMMETRIC_MAX, INT4_SYMMETRIC_MAX)
-                .round()
-                .to(TARGET_INT4_DTYPE)
+                (W_floor + final_round_up).clamp(-INT4_SYMMETRIC_MAX, INT4_SYMMETRIC_MAX).round().to(TARGET_INT4_DTYPE)
             )
             verbose(
                 f"    - Discretization audit: {best_converged_ratio * 100:.2f}% of parameters converged to strict boundaries."
@@ -433,9 +428,7 @@ class INT4Converter(BaseLearnedConverter):
             layer_group_size = 64
 
         if layer_group_size is None or N % layer_group_size != 0:
-            raise ValueError(
-                f"INT4 ConvRot W4A4 requires in_features ({N}) divisible by group_size ({layer_group_size})."
-            )
+            raise ValueError(f"INT4 ConvRot W4A4 requires in_features ({N}) divisible by group_size ({layer_group_size}).")
 
         self.last_group_size = layer_group_size
 
@@ -461,7 +454,10 @@ class INT4Converter(BaseLearnedConverter):
         # Baseline quantization (simple RTN)
         chunk_rows = self._compute_chunk_rows(rows, N, step=1)
         if chunk_rows < rows:
-            verbose(f"    - Processing INT4 quantization in row chunks of {chunk_rows}/{rows} (budget={self.chunk_budget})...")
+            chunk_desc = (
+                f"row_chunk_size={self.row_chunk_size}" if self.row_chunk_size is not None else f"budget={self.chunk_budget}"
+            )
+            verbose(f"    - Processing INT4 quantization in row chunks of {chunk_rows}/{rows} ({chunk_desc})...")
             qdata = torch.empty((rows, N), dtype=torch.int8, device=self.device)
             scale = torch.empty(rows, dtype=torch.float32, device=self.device)
             for r0 in range(0, rows, chunk_rows):
@@ -470,8 +466,7 @@ class INT4Converter(BaseLearnedConverter):
                 qdata[r0:r1] = qc
                 scale[r0:r1] = sc
                 del qc, sc
-            if self.device == "cuda" and torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            self._maybe_empty_cache()
         else:
             qdata, scale = quantize_int4_rowwise(W_rot)
 
@@ -492,8 +487,7 @@ class INT4Converter(BaseLearnedConverter):
                         qc, _ = quantize_int4_rowwise(W_rot[r0:r1])
                         qdata[r0:r1] = qc
                         del qc
-                    if self.device == "cuda" and torch.cuda.is_available():
-                        torch.cuda.empty_cache()
+                    self._maybe_empty_cache()
                 else:
                     qdata, _ = quantize_int4_rowwise(W_rot)
                 scale = scale_opt
@@ -524,9 +518,7 @@ class INT4Converter(BaseLearnedConverter):
                 Y_quant = X_rot @ dequantized_rotated.T
                 bias_adj = (Y_ref - Y_quant).mean(dim=0)
                 extra_tensors["bias_correction"] = bias_adj.cpu()
-                verbose(
-                    f"    - Phase 4: Residual Bias Calibration (bias correction norm: {bias_adj.norm().item():.6f})"
-                )
+                verbose(f"    - Phase 4: Residual Bias Calibration (bias correction norm: {bias_adj.norm().item():.6f})")
 
         # Pack signed int4 (in int8 container) 2-per-byte row-major
         packed = pack_int4_row_major(qdata)

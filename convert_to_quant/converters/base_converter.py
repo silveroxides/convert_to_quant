@@ -9,7 +9,7 @@ SVD computation, LR scheduling, and early stopping logic.
 import gc
 import math
 from abc import ABC, abstractmethod
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Tuple, Union
 
 import torch
 
@@ -62,7 +62,13 @@ class BaseLearnedConverter(ABC):
         lora_target: Optional[str] = None,
         lora_ar_threshold: float = 0.0,
         use_speed: bool = False,
-        chunk_budget: int = DEFAULT_CHUNK_ELEM_BUDGET,
+        chunk_budget: Optional[int] = DEFAULT_CHUNK_ELEM_BUDGET,
+        row_chunk_size: Optional[int] = None,
+        chunk_empty_cache: bool = True,
+        oom_cpu_fallback: bool = False,
+        oom_fallback_device: str = "cpu",
+        oom_fallback_simple: bool = False,
+        oom_max_attempts: int = 10,
         **kwargs,
     ):
         """
@@ -91,8 +97,26 @@ class BaseLearnedConverter(ABC):
             early_stop_lr: Stop when LR drops below this
             early_stop_stall: Stop after this many steps without improvement
             device: Device to use for optimization (default: auto-detect)
+            chunk_budget: Max elements per chunk; None uses default, <= 0 disables chunking
+            row_chunk_size: Fixed rows per chunk; overrides chunk_budget when set (0 disables)
+            chunk_empty_cache: Call torch.cuda.empty_cache() between chunks when on CUDA
+            oom_cpu_fallback: Retry on fallback device/simple mode on CUDA OOM
+            oom_fallback_device: Valid torch.device string for OOM fallback
+            oom_fallback_simple: Allow simple quantization fallback after OOM retries
+            oom_max_attempts: Maximum OOM recovery attempts (>= 1)
             **kwargs: Additional optimizer-specific parameters (e.g., lr)
         """
+        if chunk_budget is None:
+            chunk_budget = DEFAULT_CHUNK_ELEM_BUDGET
+        if row_chunk_size is not None and row_chunk_size < 0:
+            raise ValueError("row_chunk_size must be >= 0 or None.")
+        if oom_max_attempts < 1:
+            raise ValueError("oom_max_attempts must be >= 1.")
+        try:
+            torch.device(oom_fallback_device)
+        except (RuntimeError, ValueError, TypeError) as exc:
+            raise ValueError(f"Invalid oom_fallback_device: {oom_fallback_device!r}") from exc
+
         if device is not None:
             self.device = device
         else:
@@ -104,7 +128,14 @@ class BaseLearnedConverter(ABC):
         self.max_k = max_k
         self.full_matrix = full_matrix
 
+        # Chunking and OOM fallback configuration
         self.chunk_budget = chunk_budget
+        self.row_chunk_size = row_chunk_size
+        self.chunk_empty_cache = chunk_empty_cache
+        self.oom_cpu_fallback = oom_cpu_fallback
+        self.oom_fallback_device = oom_fallback_device
+        self.oom_fallback_simple = oom_fallback_simple
+        self.oom_max_attempts = oom_max_attempts
 
         # Optimizer configuration
         self.optimizer_choice = optimizer
@@ -154,7 +185,12 @@ class BaseLearnedConverter(ABC):
 
     def _compute_chunk_rows(self, total_rows: int, in_features: int, step: int = 1) -> int:
         """
-        Compute row chunk size bounded by self.chunk_budget and aligned to step.
+        Compute row chunk size bounded by row_chunk_size or chunk_budget and aligned to step.
+
+        When self.row_chunk_size is not None, it takes precedence over self.chunk_budget:
+        0 disables chunking (returns total_rows), and positive values are step-aligned
+        and clamped to total_rows. Otherwise, self.chunk_budget <= 0 or in_features <= 0
+        disables chunking.
 
         Args:
             total_rows: Total rows (M/N).
@@ -162,8 +198,13 @@ class BaseLearnedConverter(ABC):
             step: Row alignment factor (e.g. block size or MMA requirement).
 
         Returns:
-            Number of rows per chunk (>= step, <= total_rows).
+            Number of rows per chunk (>= step when chunked, <= total_rows).
         """
+        if self.row_chunk_size is not None:
+            if self.row_chunk_size == 0:
+                return total_rows
+            rows_by_size = max(step, (self.row_chunk_size // step) * step) if step > 1 else self.row_chunk_size
+            return min(total_rows, rows_by_size)
         if self.chunk_budget <= 0 or in_features <= 0:
             return total_rows
         rows_by_budget = max(1, self.chunk_budget // max(in_features, 1))
@@ -440,13 +481,50 @@ class BaseLearnedConverter(ABC):
                 return (best_loss - current_loss) > self.lr_threshold
         return current_loss < best_loss
 
+    @staticmethod
+    def _is_cuda_device(device: Optional[Union[str, torch.device]]) -> bool:
+        """Return True if device resolves to a CUDA device, False on None or invalid spec."""
+        if device is None:
+            return False
+        try:
+            return torch.device(device).type == "cuda"
+        except (RuntimeError, ValueError, TypeError):
+            return False
+
+    @staticmethod
+    def _devices_equal(
+        d1: Optional[Union[str, torch.device]],
+        d2: Optional[Union[str, torch.device]],
+    ) -> bool:
+        """Compare two device specs after normalizing implicit CUDA/CPU indices."""
+        if d1 is None or d2 is None:
+            return False
+        try:
+            dev1 = torch.device(d1)
+            dev2 = torch.device(d2)
+
+            def _normalize(dev: torch.device) -> Tuple[str, int]:
+                if dev.index is not None:
+                    return (dev.type, dev.index)
+                if dev.type == "cuda" and torch.cuda.is_available():
+                    return (dev.type, torch.cuda.current_device())
+                return (dev.type, 0)
+
+            return _normalize(dev1) == _normalize(dev2)
+        except (RuntimeError, ValueError, TypeError):
+            return False
+
+    def _maybe_empty_cache(self, force: bool = False) -> None:
+        """Clear CUDA cache when enabled or forced and converter device is CUDA."""
+        if (self.chunk_empty_cache or force) and self._is_cuda_device(self.device) and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
     def _cleanup_tensors(self, *tensors) -> None:
         """Delete tensors and clear GPU cache."""
         for t in tensors:
             del t
         gc.collect()
-        if self.device == "cuda":
-            torch.cuda.empty_cache()
+        self._maybe_empty_cache(force=True)
 
     @abstractmethod
     def convert(self, W_orig: torch.Tensor, key: Optional[str] = None, depth: int = -1, **kwargs) -> Tuple:
