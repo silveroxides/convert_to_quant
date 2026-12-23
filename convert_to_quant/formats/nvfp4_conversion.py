@@ -15,7 +15,7 @@ from typing import Dict, Optional
 import torch
 from safetensors.torch import save_file
 
-from ..constants import AVOID_KEY_NAMES, COMPUTE_DTYPE, FP4_BLOCK_SIZE, NORMALIZE_SCALES_ENABLED, key_matches_model_filters, resolve_model_filter_patterns, resolve_model_filter_regexes
+from ..constants import AVOID_KEY_NAMES, COMPUTE_DTYPE, DEFAULT_CHUNK_ELEM_BUDGET, FP4_BLOCK_SIZE, NORMALIZE_SCALES_ENABLED, key_matches_model_filters, resolve_model_filter_patterns, resolve_model_filter_regexes
 from ..converters.learned_nvfp4 import LearnedNVFP4Converter
 from ..converters.nvfp4_converter import NVFP4Converter
 from ..utils.comfy_quant import extract_comfy_quant_dicts, should_skip_layer_for_performance
@@ -82,6 +82,10 @@ def convert_to_nvfp4(
     lora_output: Optional[str] = None,
     output_dtype: str = "bfloat16",
     preserve_layers: Optional[str] = None,
+    # Memory-bounded optimization chunking
+    chunk_budget: Optional[int] = None,
+    row_chunk_size: Optional[int] = None,
+    chunk_empty_cache: bool = True,
 ) -> None:
     """
     Convert safetensors model to NVFP4 (FP4 E2M1) quantized format.
@@ -134,6 +138,7 @@ def convert_to_nvfp4(
         use_learned = False
         info("NVFP4 Simple mode (no learned rounding optimization)")
     else:
+        resolved_chunk_budget = DEFAULT_CHUNK_ELEM_BUDGET if chunk_budget is None else chunk_budget
         converter = LearnedNVFP4Converter(
             optimizer=optimizer,
             num_iter=num_iter,
@@ -167,6 +172,11 @@ def convert_to_nvfp4(
             lora_target=lora_target,
             lora_depth=lora_depth,
             lora_ar_threshold=lora_ar_threshold,
+            # Chunking options
+            low_memory=low_memory,
+            chunk_budget=resolved_chunk_budget,
+            row_chunk_size=row_chunk_size,
+            chunk_empty_cache=chunk_empty_cache,
         )
         use_learned = True
 
@@ -339,19 +349,48 @@ def convert_to_nvfp4(
                     output_tensors[bias_key] = original_bias
                 else:
                     X_calib_dev = calibration_data_cache[in_features].to(device=device)
-                    W_orig_dev = tensor.to(device=device, dtype=COMPUTE_DTYPE)
-                    W_dequant_dev = dequant_w.to(device=device, dtype=COMPUTE_DTYPE)
-                    b_orig_dev = original_bias.to(device=device, dtype=COMPUTE_DTYPE)
-                    weight_error = W_orig_dev - W_dequant_dev
-                    output_error = X_calib_dev @ weight_error.T
-                    bias_correction = output_error.mean(dim=0)
-                    b_new = b_orig_dev - bias_correction
-                    output_tensors[bias_key] = b_new.to(device="cpu", dtype=original_bias.dtype)
-                    verbose(
-                        f"    - Original bias mean : {original_bias.mean().item():.6f}\n    - Corrected bias mean: {output_tensors[bias_key].mean().item():.6f}"
-                    )
-                    del (W_orig_dev, W_dequant_dev, X_calib_dev, b_orig_dev, weight_error, output_error, bias_correction, b_new)
-                    if device == "cuda":
+                    is_cuda_dev = torch.device(device).type == "cuda"
+                    if low_memory and is_cuda_dev:
+                        out_features = tensor.shape[0]
+                        bias_budget = DEFAULT_CHUNK_ELEM_BUDGET if chunk_budget is None else chunk_budget
+                        if row_chunk_size == 0:
+                            bias_chunk_rows = out_features
+                        elif row_chunk_size is not None:
+                            bias_chunk_rows = row_chunk_size
+                        else:
+                            bias_chunk_rows = out_features if bias_budget <= 0 else max(1, bias_budget // max(1, in_features))
+                        bias_correction = torch.empty(out_features, device="cpu", dtype=COMPUTE_DTYPE)
+                        for r0 in range(0, out_features, bias_chunk_rows):
+                            r1 = min(r0 + bias_chunk_rows, out_features)
+                            w_orig_c = tensor[r0:r1].to(device=device, dtype=COMPUTE_DTYPE)
+                            w_deq_c = dequant_w[r0:r1].to(device=device, dtype=COMPUTE_DTYPE)
+                            weight_error_c = w_orig_c - w_deq_c
+                            output_error_c = X_calib_dev @ weight_error_c.T
+                            bias_correction[r0:r1] = output_error_c.mean(dim=0).to(device="cpu")
+                            del w_orig_c, w_deq_c, weight_error_c, output_error_c
+                        b_new = original_bias.to(device="cpu", dtype=COMPUTE_DTYPE) - bias_correction
+                        output_tensors[bias_key] = b_new.to(dtype=original_bias.dtype)
+                        verbose(
+                            f"    - Original bias mean : {original_bias.mean().item():.6f}\n    - Corrected bias mean: {output_tensors[bias_key].mean().item():.6f}"
+                        )
+                        del X_calib_dev, bias_correction, b_new
+                    else:
+                        W_orig_dev = tensor.to(device=device, dtype=COMPUTE_DTYPE)
+                        W_dequant_dev = dequant_w.to(device=device, dtype=COMPUTE_DTYPE)
+                        b_orig_dev = original_bias.to(device=device, dtype=COMPUTE_DTYPE)
+                        weight_error = W_orig_dev - W_dequant_dev
+                        output_error = X_calib_dev @ weight_error.T
+                        bias_correction = output_error.mean(dim=0)
+                        b_new = b_orig_dev - bias_correction
+                        output_tensors[bias_key] = b_new.to(device="cpu", dtype=original_bias.dtype)
+                        verbose(
+                            f"    - Original bias mean : {original_bias.mean().item():.6f}\n    - Corrected bias mean: {output_tensors[bias_key].mean().item():.6f}"
+                        )
+                        del (
+                            W_orig_dev, W_dequant_dev, X_calib_dev, b_orig_dev, weight_error, output_error, bias_correction,
+                            b_new
+                        )
+                    if is_cuda_dev:
                         torch.cuda.empty_cache()
 
         # Always create .comfy_quant metadata tensor (required for NVFP4)
