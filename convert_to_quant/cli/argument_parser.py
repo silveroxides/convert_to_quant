@@ -15,6 +15,7 @@ from ..constants import MODEL_FILTERS
 
 EXPERIMENTAL_ARGS = {
     "int4",
+    "w4a8",
     "w6a8",
     "int8",
     "nvfp4",
@@ -79,6 +80,10 @@ ADVANCED_ARGS = {
     "oom_fallback_device",
     "oom_fallback_simple",
     "oom_max_attempts",
+    # Per-model quantization presets
+    "quant_preset",
+    "list_quant_presets",
+    "export_quant_preset",
 }
 
 LEARNED_ROUNDING_ARGS = {
@@ -259,8 +264,8 @@ class MultiHelpArgumentParser(argparse.ArgumentParser):
         print("-" * 40)
 
         format_args = [
-            "int4", "w6a8", "int8", "nvfp4", "mxfp8", "convrot", "convrot_group_size", "dynamic_convrot", "make_hybrid_mxfp8",
-            "tensor_scales_path", "fallback", "block_size", "scaling_mode"
+            "int4", "w4a8", "w6a8", "int8", "nvfp4", "mxfp8", "convrot", "convrot_group_size", "dynamic_convrot",
+            "make_hybrid_mxfp8", "tensor_scales_path", "fallback", "block_size", "scaling_mode"
         ]
         for action in self._all_actions:
             if self._get_dest_name(action) in format_args:
@@ -438,6 +443,17 @@ class MultiHelpArgumentParser(argparse.ArgumentParser):
                     print(line)
 
         print()
+        print("Per-Model Quantization Presets:")
+        print("-" * 40)
+
+        preset_args = ["quant_preset", "list_quant_presets", "export_quant_preset"]
+        for action in self._all_actions:
+            if self._get_dest_name(action) in preset_args:
+                line = self._format_action_help(action)
+                if line:
+                    print(line)
+
+        print()
 
     def _print_modes_help(self):
         """Print help for conversion and utility modes."""
@@ -562,7 +578,7 @@ class MultiHelpArgumentParser(argparse.ArgumentParser):
         formatter.add_text("  --help-learned, -hl         Show learned rounding optimization options")
         formatter.add_text("                              (optimizer, num_iter, lr, top_p, etc.)")
         formatter.add_text("  --help-experimental, -he    Show experimental quantization options")
-        formatter.add_text("                              (int8, int4, w6a8, nvfp4, mxfp8, custom-layers, etc.)")
+        formatter.add_text("                              (int8, int4, w4a8, w6a8, nvfp4, mxfp8, custom-layers, etc.)")
         formatter.add_text("  --help-filters, -hf         Show model-specific exclusion filters")
         formatter.add_text("                              (t5xxl, hunyuan, wan, qwen, etc.)")
         formatter.add_text("  --help-advanced, -ha        Show advanced LR tuning and early stopping")

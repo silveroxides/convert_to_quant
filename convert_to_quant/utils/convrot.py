@@ -8,8 +8,12 @@ Based on QuaRot (2024) and ConvRot (2025) approaches, adapted for DiT models
 with group-wise rotation to avoid row-wise outlier amplification.
 """
 
+from typing import Optional, Tuple
+
 import torch
 from scipy.linalg import hadamard as scipy_hadamard
+
+from ..constants import W4A8_ALS_ITERS, W4A8_CODEBOOK_SIZE, W4A8_DEFAULT_CODEBOOK, W4A8_DEFAULT_CONVROT_GROUP_SIZE, W4A8_GATE_KURTOSIS, W4A8_KURTOSIS_SAMPLE
 
 # Cache Hadamard matrices by (size, device, dtype) to avoid recomputation
 _HADAMARD_CACHE: dict[tuple[int, str, torch.dtype], torch.Tensor] = {}
@@ -45,9 +49,7 @@ def build_hadamard(
 
     # Base H4 from Theorem 3.3 (Eq 9 in the paper)
     # Notice how every row and column sums to exactly 2
-    H4 = torch.tensor([[ 1,  1,  1, -1],
-        [ 1,  1, -1,  1],[ 1, -1,  1,  1],[-1,  1,  1,  1]
-    ], dtype=dtype, device=device)
+    H4 = torch.tensor([[1, 1, 1, -1], [1, 1, -1, 1], [1, -1, 1, 1], [-1, 1, 1, 1]], dtype=dtype, device=device)
 
     H = H4
     current_size = 4
@@ -62,6 +64,7 @@ def build_hadamard(
     _HADAMARD_CACHE[cache_key] = H_normalized
 
     return H_normalized
+
 
 def rotate_weight(
     weight: torch.Tensor,
@@ -114,9 +117,7 @@ def rotate_activation(
     orig_shape = x.shape
     features = orig_shape[-1]
     if features % group_size != 0:
-        raise ValueError(
-            f"features {features} not divisible by group_size {group_size}"
-        )
+        raise ValueError(f"features {features} not divisible by group_size {group_size}")
     n_groups = features // group_size
 
     # (..., features) → (..., n_groups, group_size)
@@ -138,14 +139,19 @@ def resolve_int8_convrot_group_size(
     return None
 
 
-def find_max_compatible_group_size(in_features: int, min_group_size: int = 256) -> int | None:
-    """Find the largest power of 4 group size >= min_group_size that divides in_features."""
-    if in_features < min_group_size:
+def find_max_compatible_group_size(
+    in_features: int,
+    min_group_size: int = 256,
+    max_group_size: int | None = None,
+) -> int | None:
+    """Find the largest power of 4 group size in [min_group_size, max_group_size] that divides in_features."""
+    upper = min(in_features, max_group_size) if max_group_size is not None else in_features
+    if upper < min_group_size:
         return None
 
     import math
-    max_k = int(math.log(in_features, 4))
-    group_size = 4 ** max_k
+    max_k = int(math.log(upper, 4))
+    group_size = 4**max_k
 
     while group_size >= min_group_size:
         if in_features % group_size == 0:
@@ -307,12 +313,12 @@ def unpack_int6_w6a8(qdata_packed: torch.Tensor, k: int) -> torch.Tensor:
     if k <= 0 or k % 32 != 0 or cols != (3 * k) // 4:
         raise ValueError(f"unpack_int6_w6a8 expected cols={(3 * k) // 4} for K={k}, got cols={cols}")
     packed = qdata_packed.view(torch.uint8).to(torch.int32)
-    low = packed[:, : k // 2]
+    low = packed[:, :k // 2]
     codes = torch.empty(n, k, dtype=torch.int32, device=qdata_packed.device)
     codes[:, 0::2] = low & 0xF
     codes[:, 1::2] = (low >> 4) & 0xF
     shifts = torch.tensor([0, 2, 4, 6], device=qdata_packed.device, dtype=torch.int32)
-    hi = (packed[:, k // 2 :].unsqueeze(-1) >> shifts) & 0x3
+    hi = (packed[:, k // 2:].unsqueeze(-1) >> shifts) & 0x3
     codes |= hi.reshape(n, k) << 4
     return codes
 
@@ -416,8 +422,8 @@ def quantize_w6a8_grouped(
     for _ in range(_W6A8_ALS_ITERS):
         quantized_levels = level_table[quantized]
         group_scale = (
-            (grouped_weight * quantized_levels).sum(-1, keepdim=True)
-            / (quantized_levels * quantized_levels).sum(-1, keepdim=True).clamp(min=1e-8)
+            (grouped_weight * quantized_levels).sum(-1, keepdim=True) /
+            (quantized_levels * quantized_levels).sum(-1, keepdim=True).clamp(min=1e-8)
         ).clamp(min=1e-8)
         quantized = _assign(grouped_weight / group_scale)
 
@@ -462,3 +468,215 @@ def dequantize_w6a8_rotated(
     """Decode packed W6A8 weights to float32 in the rotated ConvRot basis."""
     int8_weight = dequantize_w6a8_to_int8_grid(qdata_packed, s_rel, group_size=group_size)
     return (int8_weight.float() * s_channel.float().view(-1, 1)).contiguous()
+
+
+def validate_w4a8_shape(rows: int, cols: int, group_size: int, convrot_group_size: int) -> None:
+    """Validate N (rows), K (cols), group_size, and convrot_group_size for W4A8 storage."""
+    if rows <= 0 or cols <= 0:
+        raise ValueError(f"W4A8 requires positive 2D shape, got ({rows}, {cols})")
+    if cols % 32 != 0 or group_size < 16 or group_size % 16 != 0 or cols % group_size != 0:
+        raise ValueError(
+            "W4A8 storage requires K divisible by 32 and group_size a multiple of 16 "
+            f"dividing K, got K={cols}, group_size={group_size}"
+        )
+    if convrot_group_size != 256 or cols % 256 != 0:
+        raise ValueError(
+            f"W4A8 ConvRot requires convrot_group_size=256 dividing K={cols} "
+            f"(comfy-kitchen fused ConvRot kernel only supports group_size 256), "
+            f"got convrot_group_size={convrot_group_size}"
+        )
+
+
+def resolve_w4a8_convrot_group_size(
+    in_features: int,
+    requested_group_size: Optional[int] = None,
+    dynamic: bool = False,
+) -> Optional[int]:
+    """Resolve ConvRot group size for W4A8 (delegates to W6A8's 256-only constraint)."""
+    req = W4A8_DEFAULT_CONVROT_GROUP_SIZE if requested_group_size is None else requested_group_size
+    return resolve_w6a8_convrot_group_size(in_features, requested_group_size=req, dynamic=dynamic)
+
+
+def default_w4a8_codebook(device: Optional[torch.device] = None) -> torch.Tensor:
+    """Return the default 16-entry W4A8 float32 codebook."""
+    return torch.tensor(W4A8_DEFAULT_CODEBOOK, dtype=torch.float32, device=device)
+
+
+def _fit_w4a8_codebook(
+    normalized: torch.Tensor,
+    levels: int = 16,
+    iterations: int = 25,
+    sample_size: int = 300000,
+) -> torch.Tensor:
+    """Fit a sorted 1D Lloyd-Max k-means codebook matching comfy-kitchen W4A8."""
+    x = normalized.detach().float().reshape(-1)
+    if x.numel() == 0:
+        if levels == W4A8_CODEBOOK_SIZE:
+            return default_w4a8_codebook(device=normalized.device)
+        return torch.linspace(-1.0, 1.0, levels, device=normalized.device, dtype=torch.float32)
+
+    if x.numel() > sample_size:
+        idx = torch.linspace(0, x.numel() - 1, sample_size, device=x.device).long()
+        x = x[idx]
+
+    x_sorted = x.sort().values
+    q = torch.linspace(0.5 / levels, 1.0 - 0.5 / levels, levels, device=x.device, dtype=torch.float32)
+    init_idx = (q * (x_sorted.numel() - 1)).round().long().clamp(0, x_sorted.numel() - 1)
+    centroids = x_sorted[init_idx].clone()
+
+    for _ in range(iterations):
+        mids = 0.5 * (centroids[:-1] + centroids[1:])
+        buckets = torch.searchsorted(mids, x)
+        counts = torch.bincount(buckets, minlength=levels)
+        sums = torch.zeros(levels, device=x.device, dtype=torch.float32)
+        sums.scatter_add_(0, buckets, x)
+        nonempty = counts > 0
+        new_centroids = torch.where(nonempty, sums / counts.clamp(min=1).float(), centroids)
+        if (new_centroids - centroids).abs().max().item() < 1e-6:
+            centroids = new_centroids
+            break
+        centroids = new_centroids
+
+    return centroids.sort().values.contiguous()
+
+
+def select_w4a8_codebook(normalized: torch.Tensor, levels: int = 16) -> torch.Tensor:
+    """Select default or Lloyd-Max W4A8 codebook via excess kurtosis gate."""
+    flat = normalized.detach().float().reshape(-1)
+    if flat.numel() == 0:
+        return default_w4a8_codebook(device=normalized.device)
+    if flat.numel() > W4A8_KURTOSIS_SAMPLE:
+        idx = torch.linspace(0, flat.numel() - 1, W4A8_KURTOSIS_SAMPLE, device=flat.device).long()
+        sample = flat[idx]
+    else:
+        sample = flat
+    centered = sample - sample.mean()
+    var = centered.pow(2).mean()
+    if var.item() < 1e-12:
+        return default_w4a8_codebook(device=normalized.device)
+    kurtosis = (centered.pow(4).mean() / (var * var) - 3.0).item()
+    if levels == W4A8_CODEBOOK_SIZE and kurtosis <= W4A8_GATE_KURTOSIS:
+        return default_w4a8_codebook(device=normalized.device)
+    return _fit_w4a8_codebook(normalized, levels=levels)
+
+
+def _w4a8_assign_codes(normalized: torch.Tensor, codebook: torch.Tensor) -> torch.Tensor:
+    """Assign normalized values to nearest sorted codebook index (ties -> lower index, int32)."""
+    cb = codebook.contiguous()
+    last = cb.numel() - 1
+    pos = torch.searchsorted(cb, normalized.contiguous())
+    lo = (pos - 1).clamp(0, last)
+    hi = pos.clamp(0, last)
+    dlo = (normalized - cb[lo]).abs()
+    dhi = (normalized - cb[hi]).abs()
+    return torch.where(dhi < dlo, hi, lo).to(torch.int32)
+
+
+def pack_int4_w4a8(unsigned: torch.Tensor) -> torch.Tensor:
+    """Pack unsigned 4-bit codebook indices [N, K] (in [0, 15]) into int8 [N, K//2]."""
+    if unsigned.ndim != 2:
+        raise ValueError(f"pack_int4_w4a8 expects a 2D tensor, got shape {tuple(unsigned.shape)}")
+    k = unsigned.shape[1]
+    if k <= 0 or k % 2 != 0:
+        raise ValueError(f"pack_int4_w4a8 requires positive even K, got {k}")
+    u = unsigned.to(torch.int32)
+    return ((u[:, 0::2] & 15) | ((u[:, 1::2] & 15) << 4)).to(torch.int8).contiguous()
+
+
+def unpack_int4_w4a8(packed: torch.Tensor, k: int) -> torch.Tensor:
+    """Inverse of pack_int4_w4a8: int8 [N, K//2] -> int32 [N, K] unsigned indices in [0, 15]."""
+    if packed.ndim != 2 or packed.dtype != torch.int8:
+        raise ValueError(f"unpack_int4_w4a8 expects a 2D int8 tensor, got {packed.dtype} {tuple(packed.shape)}")
+    n, cols = packed.shape
+    if k <= 0 or k % 2 != 0 or cols != k // 2:
+        raise ValueError(f"unpack_int4_w4a8 expected cols={k // 2} for K={k}, got cols={cols}")
+    u8 = packed.view(torch.uint8).to(torch.int32)
+    codes = torch.empty((n, k), dtype=torch.int32, device=packed.device)
+    codes[:, 0::2] = u8 & 0xF
+    codes[:, 1::2] = (u8 >> 4) & 0xF
+    return codes
+
+
+def quantize_w4a8_grouped(
+    W_rot: torch.Tensor,
+    group_size: int = 16,
+    scale_dtype: torch.dtype = torch.float8_e4m3fn,
+    codebook_override: Optional[torch.Tensor] = None,
+    scale_search: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize an already ConvRot-rotated weight [N, K] into W4A8 codebook indices and dual scales.
+
+    Returns:
+        Tuple of (unsigned_codes [N, K] in [0, 15], s_rel [N, K//G], s_channel [N] float32, codebook [16] float32).
+    """
+    if scale_dtype not in (torch.float32, torch.float8_e4m3fn):
+        raise ValueError(f"scale_dtype must be float32 or float8_e4m3fn, got {scale_dtype}")
+    n, k = W_rot.shape
+    if k <= 0 or k % 32 != 0 or group_size < 16 or group_size % 16 != 0 or k % group_size != 0:
+        raise ValueError(f"W4A8 requires K%32==0 and group_size%16==0 dividing K, got K={k}, group_size={group_size}")
+
+    groups = k // group_size
+    grouped_weight = W_rot.float().view(n, groups, group_size)
+    amax = grouped_weight.abs().amax(dim=-1, keepdim=True)
+    group_scale = amax.clamp(min=1e-8)
+
+    if codebook_override is not None:
+        codebook = codebook_override.to(device=W_rot.device, dtype=torch.float32).reshape(-1)
+        if codebook.numel() != W4A8_CODEBOOK_SIZE:
+            raise ValueError(f"W4A8 codebook must have {W4A8_CODEBOOK_SIZE} entries, got {codebook.numel()}")
+        codebook = codebook.sort().values.contiguous()
+    else:
+        codebook = select_w4a8_codebook(grouped_weight / group_scale, levels=W4A8_CODEBOOK_SIZE)
+
+    quantized = _w4a8_assign_codes(grouped_weight / group_scale, codebook)
+    for _ in range(W4A8_ALS_ITERS):
+        q_vals = codebook[quantized]
+        group_scale = (
+            (grouped_weight * q_vals).sum(-1, keepdim=True) / (q_vals * q_vals).sum(-1, keepdim=True).clamp(min=1e-8)
+        ).clamp(min=1e-8)
+        quantized = _w4a8_assign_codes(grouped_weight / group_scale, codebook)
+
+    shifted_weight = codebook[quantized] * group_scale
+    s_channel = (shifted_weight.abs().amax(dim=(1, 2)) / 127.0).clamp(min=1e-8)
+    s_rel = (group_scale.squeeze(-1) / s_channel.unsqueeze(1)).float().contiguous()
+    if scale_dtype != torch.float32:
+        s_rel = s_rel.to(scale_dtype).contiguous()
+
+    if scale_search:
+        s_rel, unsigned = _w6a8_search_group_scale(grouped_weight, s_rel, s_channel, codebook)
+    else:
+        levels = _w6a8_grid_levels(codebook, s_rel)
+        unsigned = _w6a8_assign_grid(grouped_weight, levels, s_channel)
+
+    return unsigned.view(n, k), s_rel, s_channel.float().contiguous(), codebook.float().contiguous()
+
+
+def dequantize_w4a8_to_int8_grid(
+    codes: torch.Tensor,
+    s_rel: torch.Tensor,
+    codebook: torch.Tensor,
+    group_size: int = 16,
+) -> torch.Tensor:
+    """Decode packed or unpacked W4A8 codes to the grouped INT8 grid consumed by the GEMM."""
+    n = codes.shape[0]
+    groups = s_rel.shape[1]
+    k = groups * group_size
+    if codes.dtype == torch.int8 and codes.shape[1] == k // 2:
+        idx = unpack_int4_w4a8(codes, k).long()
+    else:
+        idx = codes.long()
+    cb = codebook.to(device=codes.device, dtype=torch.float32)
+    values = cb[idx].view(n, groups, group_size) * s_rel.to(device=codes.device, dtype=torch.float32).unsqueeze(-1)
+    return values.view(n, k).round().clamp_(-127, 127).to(torch.int8)
+
+
+def dequantize_w4a8_rotated(
+    codes: torch.Tensor,
+    s_rel: torch.Tensor,
+    s_channel: torch.Tensor,
+    codebook: torch.Tensor,
+    group_size: int = 16,
+) -> torch.Tensor:
+    """Decode packed or unpacked W4A8 weights to float32 in the rotated ConvRot basis."""
+    int8_weight = dequantize_w4a8_to_int8_grid(codes, s_rel, codebook, group_size=group_size)
+    return (int8_weight.float() * s_channel.to(device=int8_weight.device, dtype=torch.float32).view(-1, 1)).contiguous()

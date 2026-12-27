@@ -62,7 +62,7 @@ def create_comfy_quant_tensor(
 
     Args:
         format_type: One of "float8_e4m3fn", "float8_e4m3fn_rowwise", "float8_e4m3fn_blockwise",
-                     "int8_tensorwise", "int8_blockwise", "convrot_w4a4", or "w6a8_int8"
+                     "int8_tensorwise", "int8_blockwise", "convrot_w4a4", "w6a8_int8", or "asym_w4a8_int8"
                      (note: "mxfp8" (32) and "nvfp4" (16) use ComfyUI quant_ops.py fixed block sizes /
                      optional block_size, while standalone mxfp8_conversion.py / nvfp4_conversion.py
                      emit "group_size" + "orig_shape" directly and fp8_conversion.py meta_entry records "group_size")
