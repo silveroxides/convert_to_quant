@@ -180,6 +180,8 @@ class TestOutputDtype(unittest.TestCase):
             "model.language_model.layers.34.attn.weight": torch.randn(2, 2, dtype=torch.float32),
             "model.language_model.layers.35.attn.weight": torch.randn(2, 2, dtype=torch.float32),
             "model.visual.blocks.23.attn.weight": torch.randn(2, 2, dtype=torch.float32),
+            "model.visual.merger.dense.weight": torch.randn(2, 2, dtype=torch.float32),
+            "model.embed_tokens.weight": torch.randn(2, 2, dtype=torch.float32),
             "model.mtp.layers.2.attn.weight": torch.randn(2, 2, dtype=torch.float32),
             "model.visual.patch_embed.proj.weight": torch.randn(2, 2, 2, 2, dtype=torch.float32),
         }
@@ -193,10 +195,33 @@ class TestOutputDtype(unittest.TestCase):
         )
 
         self.assertEqual(tensors["model.language_model.layers.34.attn.weight"].dtype, torch.float16)
-        self.assertEqual(tensors["model.language_model.layers.35.attn.weight"].dtype, torch.float32)
-        self.assertEqual(tensors["model.visual.blocks.23.attn.weight"].dtype, torch.float32)
+        self.assertEqual(tensors["model.language_model.layers.35.attn.weight"].dtype, torch.float16)
+        self.assertEqual(tensors["model.visual.blocks.23.attn.weight"].dtype, torch.float16)
+        # embed_tokens is in AVOID_KEY_NAMES so unquantized embed_tokens always preserves source dtype
+        self.assertEqual(tensors["model.embed_tokens.weight"].dtype, torch.float32)
+        self.assertEqual(tensors["model.visual.merger.dense.weight"].dtype, torch.float32)
         self.assertEqual(tensors["model.mtp.layers.2.attn.weight"].dtype, torch.float32)
         self.assertEqual(tensors["model.visual.patch_embed.proj.weight"].dtype, torch.float32)
+
+        composed = {
+            "model.language_model.layers.34.attn.weight": torch.randn(2, 2, dtype=torch.float32),
+            "model.visual.blocks.23.attn.weight": torch.randn(2, 2, dtype=torch.float32),
+            "model.embed_tokens.weight": torch.randn(2, 2, dtype=torch.float32),
+        }
+        cast_unquantized_weights(
+            composed,
+            quantized_weight_keys=set(),
+            output_dtype="float16",
+            preserve_pattern=None,
+            filter_flags={
+                "qwen_vlm": True,
+                "text_embed_head": True,
+                "visual_tower": True
+            },
+        )
+        self.assertEqual(composed["model.language_model.layers.34.attn.weight"].dtype, torch.float16)
+        self.assertEqual(composed["model.visual.blocks.23.attn.weight"].dtype, torch.float32)
+        self.assertEqual(composed["model.embed_tokens.weight"].dtype, torch.float32)
 
     def test_exclude_layers_preserves_source_dtype(self):
         import re

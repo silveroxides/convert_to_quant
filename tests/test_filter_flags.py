@@ -416,27 +416,27 @@ class TestFilterFlags(unittest.TestCase):
     # ------------------------------------------------------------------
 
     QWEN35_SKIPPED = [
-        "model.layers.0.attn",
-        "model.layers.63.attn",
-        "model.language_model.layers.0.attn",
-        "model.language_model.layers.35.attn",
-        "lm_head",
-        "embed_tokens",
         "in_proj_a",
         "in_proj_b",
         "visual.merger.dense",
-        "model.visual.deepstack_merger_list.2.linear_fc1",
-        "model.visual.blocks.23.attn",
         "mtp.fc",
         "model.mtp.layers.2.attn",
         "visual.pos_embed",
-        "visual.patch_embed.proj",
-        "visual.blocks.0.attn",
     ]
     QWEN35_KEPT = [
         "transformer.blocks.2.attn.qkv",
         "net.blocks.2.attn",
+        "model.layers.0.attn",
+        "model.layers.63.attn",
+        "model.language_model.layers.0.attn",
         "model.language_model.layers.34.attn",
+        "model.language_model.layers.35.attn",
+        "lm_head",
+        "embed_tokens",
+        "model.visual.deepstack_merger_list.2.linear_fc1",
+        "model.visual.blocks.23.attn",
+        "visual.patch_embed.proj",
+        "visual.blocks.0.attn",
     ]
 
     def test_fp8_qwen35_flag_skips_excluded_layers(self):
@@ -457,6 +457,20 @@ class TestFilterFlags(unittest.TestCase):
             self.assertFalse(_is_quantized(out, base), f"--qwen_vlm: {base} should NOT be quantized")
         for base in self.QWEN35_KEPT:
             self.assertTrue(_is_quantized(out, base), f"--qwen_vlm: {base} should still be quantized")
+
+    def test_fp8_composable_text_embed_head_and_visual_tower_filters(self):
+        out = self._run_fp8({"qwen_vlm": True, "text_embed_head": True, "visual_tower": True, "generic_text": True})
+        for base in (
+            "lm_head",
+            "embed_tokens",
+            "model.visual.deepstack_merger_list.2.linear_fc1",
+            "model.visual.blocks.23.attn",
+            "visual.patch_embed.proj",
+            "visual.blocks.0.attn",
+        ):
+            self.assertFalse(_is_quantized(out, base), f"composable filters: {base} should NOT be quantized")
+            self.assertIn(f"{base}.weight", out)
+        self.assertTrue(_is_quantized(out, "model.language_model.layers.34.attn"))
 
     def test_nvfp4_qwen35_flag_skips_excluded_layers(self):
         out = self._run_nvfp4({"qwen35": True, "generic_text": True})
@@ -598,9 +612,7 @@ class TestFilterFlags(unittest.TestCase):
         # qwen35 uses exclude — use a separate output file to avoid Windows
         # file-lock when calling _run_fp8 twice in the same test method
         out = self._run_fp8({"qwen35": True})
-        self.assertFalse(
-            _is_quantized(out, "model.layers.0.attn"), "exclude (qwen35): model.layers.0.attn must not be quantized"
-        )
+        self.assertFalse(_is_quantized(out, "in_proj_a"), "exclude (qwen35): in_proj_a must not be quantized")
 
     # ------------------------------------------------------------------
     # 11. --exclude-layers regex (FP8 path)
@@ -1024,6 +1036,9 @@ class TestNewFilterAndMiniMaxH3Conversions(unittest.TestCase):
                         self.assertTrue(_is_quantized(out, base), f"{label}: {base} should be quantized")
 
     def test_int4_qwen_vlm_exclude_final_language_layer_key_ordering(self):
+        from unittest.mock import patch
+
+        from convert_to_quant.constants import MODEL_FILTERS
         from convert_to_quant.formats.int4_conversion import convert_to_int4
 
         model = {
@@ -1031,25 +1046,33 @@ class TestNewFilterAndMiniMaxH3Conversions(unittest.TestCase):
             "model.language_model.layers.1.attn.weight": torch.randn(64, 256, dtype=torch.float32),
             "model.language_model.layers.2.attn.weight": torch.randn(64, 256, dtype=torch.float32),
         }
-        with tempfile.TemporaryDirectory() as tmpdir:
-            out, _ = self._run_converter(
-                tmpdir,
-                "int4_qwen_vlm",
-                model,
-                lambda i, o: convert_to_int4(
-                    i,
-                    o,
-                    filter_flags={"qwen_vlm": True},
-                    simple=True,
-                    convrot=True,
-                    convrot_group_size=64,
-                    calib_samples=4,
-                    seed=0,
-                    device="cpu",
-                    comfy_quant=True,
-                    save_quant_metadata=False,
-                ),
-            )
+        patched_filters = dict(MODEL_FILTERS)
+        patched_filters["_test_final_layer"] = {
+            "help": "Test filter with exclude_final_language_layer",
+            "category": "text",
+            "exclude": [".layers.0."],
+            "exclude_final_language_layer": True,
+        }
+        with patch.dict(MODEL_FILTERS, patched_filters, clear=False):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                out, _ = self._run_converter(
+                    tmpdir,
+                    "int4_final_layer",
+                    model,
+                    lambda i, o: convert_to_int4(
+                        i,
+                        o,
+                        filter_flags={"_test_final_layer": True},
+                        simple=True,
+                        convrot=True,
+                        convrot_group_size=64,
+                        calib_samples=4,
+                        seed=0,
+                        device="cpu",
+                        comfy_quant=True,
+                        save_quant_metadata=False,
+                    ),
+                )
             self.assertFalse(_is_quantized(out, "model.language_model.layers.0.attn"))
             self.assertTrue(_is_quantized(out, "model.language_model.layers.1.attn"))
             self.assertFalse(_is_quantized(out, "model.language_model.layers.2.attn"))

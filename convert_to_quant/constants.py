@@ -95,8 +95,10 @@ ANIMA_LAYER_KEYNAMES = [
     "net.blocks.0.", "net.blocks.1.adaln_modulation", "final_layer", "llm_adapter", "t_embedder", "x_embedder"
 ]
 LENS_LAYER_KEYNAMES = ["time_text_embed", "img_in", "norm_out", "proj_out", "img_mod.1", "txt_mod.1", "txt_in"]
-QWEN_VLM_AVOID_KEY_NAMES = [".layers.0.", "lm_head", "embed_tokens", "in_proj_a", "in_proj_b", "visual.", "mtp."]
+QWEN_VLM_AVOID_KEY_NAMES = ["in_proj_a", "in_proj_b", "mtp.", "visual.merger.", "visual.pos_embed"]
 QWEN35_AVOID_KEY_NAMES = QWEN_VLM_AVOID_KEY_NAMES
+TEXT_EMBED_HEAD_AVOID_KEY_NAMES = ["embed_tokens", "lm_head"]
+VISUAL_TOWER_AVOID_KEY_NAMES = ["visual.", "vision_model.", "vision_tower."]
 LTXV2_LAYER_KEYNAMES = [
     "scale_shift_table",
     "text_embedding_projection",
@@ -178,15 +180,24 @@ MODEL_FILTERS = {
         "exclude": GEMMA4_AVOID_KEY_NAMES
     },
     "qwen_vlm": {
-        "help": "Qwen VLM family: skip first/last language layers, embeddings, MTP, and the full visual encoder",
+        "help": "Qwen VLM essentials: skip GatedDeltaNet in_proj_a/b, MTP, and visual merger/pos_embed",
         "category": "text",
         "exclude": QWEN_VLM_AVOID_KEY_NAMES,
-        "exclude_final_language_layer": True,
     },
     "qwen35": {
         "help": "Compatibility alias for --qwen_vlm",
         "category": "text",
         "alias_for": "qwen_vlm",
+    },
+    "text_embed_head": {
+        "help": "Shared LLM/VLM embeddings and output head: skip embed_tokens and lm_head",
+        "category": "text",
+        "exclude": TEXT_EMBED_HEAD_AVOID_KEY_NAMES,
+    },
+    "visual_tower": {
+        "help": "Shared VLM vision tower: skip visual., vision_model., and vision_tower. encoders",
+        "category": "text",
+        "exclude": VISUAL_TOWER_AVOID_KEY_NAMES,
     },
     "umt5": {
         "help": "UMT5 text encoder: skip norms/embeddings and keep relative_attention_bias high-precision",
