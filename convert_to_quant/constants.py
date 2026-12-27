@@ -575,6 +575,35 @@ W6A8_DEFAULT_GROUP_SIZE = 16  # Default per-group s_rel size (must be >= 16 and 
 W6A8_DEFAULT_CONVROT_GROUP_SIZE = 256  # Default ConvRot Hadamard rotation group size
 W6A8_SCALE_REL_DTYPE = torch.float8_e4m3fn  # Per-group relative scale dtype (required for fast CUDA paths)
 
+# W4A8 (4-bit asymmetric codebook ConvRot weights, INT8 activations) constants
+TARGET_W4A8_DTYPE = torch.int8  # Packed format: 2 unsigned 4-bit codebook indices per byte
+W4A8_CODEBOOK_SIZE = 16  # 4-bit asymmetric codebook (16 float32 levels)
+W4A8_GATE_KURTOSIS = -0.1  # Excess kurtosis threshold for default vs Lloyd-Max fitted codebook
+W4A8_KURTOSIS_SAMPLE = 1 << 19  # Max sample size for kurtosis gate
+W4A8_CODEBOOK_SAMPLE_ELEMS = 1 << 22  # Max sample size for codebook fitting
+W4A8_ALS_ITERS = 2  # Alternating least squares refinement iterations
+W4A8_DEFAULT_CODEBOOK = (
+    -0.980602,
+    -0.794529,
+    -0.638165,
+    -0.500986,
+    -0.377321,
+    -0.263187,
+    -0.155210,
+    -0.050720,
+    0.052541,
+    0.156985,
+    0.265284,
+    0.379533,
+    0.502636,
+    0.638953,
+    0.794876,
+    0.980671,
+)
+W4A8_DEFAULT_GROUP_SIZE = 16  # Default per-group s_rel size (must be >= 16 and multiple of 16)
+W4A8_DEFAULT_CONVROT_GROUP_SIZE = 256  # Default ConvRot Hadamard rotation group size
+W4A8_SCALE_REL_DTYPE = torch.float8_e4m3fn  # Per-group relative scale dtype (required for fast CUDA paths)
+
 # Streaming chunk element budget (~4M elements, ~16 MB FP32 buffer per chunk)
 # Used to cap peak host/device working set across all converters on massive layers
 DEFAULT_CHUNK_ELEM_BUDGET = 1 << 22  # 4194304 elems
@@ -636,6 +665,8 @@ VALID_QUANT_FORMATS = {
     "convrot_w4a4",  # ComfyUI metadata format name
     "w6a8_int8",  # W6A8 uniform 6-bit ConvRot quantization (ComfyUI format name)
     "w6a8",  # Alias for w6a8_int8
+    "asym_w4a8_int8",  # W4A8 asymmetric 4-bit codebook ConvRot quantization (ComfyUI format name)
+    "w4a8",  # Alias for asym_w4a8_int8
     "nvfp4",  # NVIDIA FP4 E2M1 block quantization
     "mxfp8",  # Microscaling FP8 block quantization
     "hybrid_mxfp8",  # Hybrid MXFP8 (MXFP8 + tensorwise fallback)

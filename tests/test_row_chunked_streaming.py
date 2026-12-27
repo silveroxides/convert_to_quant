@@ -12,6 +12,7 @@ from convert_to_quant.converters.int4_converter import INT4Converter
 from convert_to_quant.converters.learned_mxfp8 import LearnedMXFP8Converter
 from convert_to_quant.converters.learned_nvfp4 import LearnedNVFP4Converter
 from convert_to_quant.converters.learned_rounding import LearnedRoundingConverter
+from convert_to_quant.converters.w4a8_converter import W4A8Converter
 from convert_to_quant.converters.w6a8_converter import W6A8Converter
 
 
@@ -31,6 +32,26 @@ def test_w6a8_row_chunked_parity():
     assert torch.equal(p_full, p_chunked)
     assert torch.equal(s_rel_full.view(torch.uint8), s_rel_chunked.view(torch.uint8))
     assert torch.equal(s_ch_full, s_ch_chunked)
+    assert torch.allclose(dq_full, dq_chunked, atol=1e-5)
+
+
+def test_w4a8_row_chunked_parity():
+    torch.manual_seed(1234)
+    rows, cols = 128, 256
+    W = torch.randn(rows, cols)
+
+    # Full budget (single chunk)
+    conv_full = W4A8Converter(no_learned_rounding=True, chunk_budget=1 << 28)
+    p_full, s_rel_full, s_ch_full, cb_full, dq_full, _ = conv_full.convert(W)
+
+    # Small budget (forcing 32-row chunks)
+    conv_chunked = W4A8Converter(no_learned_rounding=True, chunk_budget=32 * cols)
+    p_chunked, s_rel_chunked, s_ch_chunked, cb_chunked, dq_chunked, _ = conv_chunked.convert(W)
+
+    assert torch.equal(p_full, p_chunked)
+    assert torch.equal(s_rel_full.view(torch.uint8), s_rel_chunked.view(torch.uint8))
+    assert torch.equal(s_ch_full, s_ch_chunked)
+    assert torch.equal(cb_full, cb_chunked)
     assert torch.allclose(dq_full, dq_chunked, atol=1e-5)
 
 
