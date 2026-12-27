@@ -213,3 +213,8 @@ out_*.safetensors
 # Local Only
 references/
 local/
+audit/
+old_sessions/
+plans/
+.pytest_tmp/
+AGENTS-LOCAL.md
