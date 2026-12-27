@@ -570,7 +570,20 @@ def convert_to_fp8_scaled(
         # Log what we're doing - User requested NORMAL (DEFAULT) be detailed per-tensor
         if use_layer_config:
             fmt = layer_settings["format"]
-            info(f"({i + 1}/{total_weights}) Processing (config {fmt}): {key}")
+            cfg_tags = []
+            if layer_settings.get("scaling_mode") == "row":
+                cfg_tags.append("row")
+            if layer_settings.get("group_size") is not None:
+                cfg_tags.append(f"gs={layer_settings['group_size']}")
+            elif layer_settings.get("block_size") is not None:
+                cfg_tags.append(f"bs={layer_settings['block_size']}")
+            if layer_settings.get("convrot") or layer_settings.get("dynamic_convrot"):
+                cgs = layer_settings.get("convrot_group_size") or layer_settings.get("convrot_groupsize") or 256
+                cfg_tags.append(f"convrot={cgs}")
+            if layer_settings.get("full_precision_matrix_mult"):
+                cfg_tags.append("fpmm")
+            cfg_label = f"{fmt} ({', '.join(cfg_tags)})" if cfg_tags else fmt
+            info(f"({i + 1}/{total_weights}) Processing (config {cfg_label}): {key}")
             custom_count += 1  # Count layer_config as custom
         elif use_custom:
             info(f"({i + 1}/{total_weights}) Processing (custom {custom_type.upper()}): {key}")
@@ -612,6 +625,9 @@ def convert_to_fp8_scaled(
             cfg_convrot = layer_settings.get("convrot", False)
             cfg_dynamic_convrot = layer_settings.get("dynamic_convrot", False)
             cfg_convrot_group_size = layer_settings.get("convrot_group_size")
+            if cfg_convrot_group_size is None:
+                cfg_convrot_group_size = layer_settings.get("convrot_groupsize")
+            cfg_convrot_max_group_size = layer_settings.get("convrot_max_group_size")
             if cfg_block_size is not None:
                 cfg_overrides["block_size"] = cfg_block_size
             if cfg_scaling_mode is not None:
@@ -625,6 +641,8 @@ def convert_to_fp8_scaled(
                     cfg_overrides["convrot_group_size"] = cfg_convrot_group_size
             elif cfg_convrot_group_size is not None:
                 cfg_overrides["convrot_group_size"] = cfg_convrot_group_size
+            if cfg_convrot_max_group_size is not None:
+                cfg_overrides["convrot_max_group_size"] = cfg_convrot_max_group_size
             converter = create_converter_for_format(
                 layer_format,
                 cfg_overrides if cfg_overrides else None,
@@ -755,7 +773,12 @@ def convert_to_fp8_scaled(
             if dynamic_convrot:
                 from ..utils.convrot import find_max_compatible_group_size
                 min_gs = getattr(converter, "convrot_group_size", 256)
-                layer_gs = find_max_compatible_group_size(in_features, min_group_size=min_gs)
+                max_gs = getattr(converter, "convrot_max_group_size", None)
+                layer_gs = find_max_compatible_group_size(
+                    in_features,
+                    min_group_size=min_gs,
+                    max_group_size=max_gs,
+                )
                 if layer_gs is not None:
                     convrot_group_size = layer_gs
                     convrot_applied = True
@@ -791,7 +814,7 @@ def convert_to_fp8_scaled(
             cache_entry = calibration_data_cache.get(in_features)
             calib_data_loaded = False
             if isinstance(cache_entry, str):
-                with MemoryEfficientSafeOpen(cache_entry, low_memory=True) as calib_loader:
+                with MemoryEfficientSafeOpen(cache_entry, low_memory=True, quiet=True) as calib_loader:
                     calibration_data = calib_loader.get_tensor("calib_data")
                 calib_data_loaded = True
             else:
@@ -813,7 +836,7 @@ def convert_to_fp8_scaled(
             cache_entry = calibration_data_cache.get(in_features)
             calib_data_loaded = False
             if isinstance(cache_entry, str):
-                with MemoryEfficientSafeOpen(cache_entry, low_memory=True) as calib_loader:
+                with MemoryEfficientSafeOpen(cache_entry, low_memory=True, quiet=True) as calib_loader:
                     calibration_data = calib_loader.get_tensor("calib_data")
                 calib_data_loaded = True
             else:
@@ -836,7 +859,7 @@ def convert_to_fp8_scaled(
             calib_data_loaded = False
             if isinstance(cache_entry, str):
                 # Load from disk cache
-                with MemoryEfficientSafeOpen(cache_entry, low_memory=True) as calib_loader:
+                with MemoryEfficientSafeOpen(cache_entry, low_memory=True, quiet=True) as calib_loader:
                     calibration_data = calib_loader.get_tensor("calib_data")
                 calib_data_loaded = True
             else:
@@ -1081,7 +1104,7 @@ def convert_to_fp8_scaled(
                         cache_entry = calibration_data_cache[in_features]
                         if isinstance(cache_entry, str):
                             # Disk cache: load using MemoryEfficientSafeOpen
-                            with MemoryEfficientSafeOpen(cache_entry, low_memory=True) as calib_loader:
+                            with MemoryEfficientSafeOpen(cache_entry, low_memory=True, quiet=True) as calib_loader:
                                 calib_data = calib_loader.get_tensor("calib_data")
                         else:
                             # CPU cache

@@ -80,6 +80,10 @@ ADVANCED_ARGS = {
     "oom_fallback_device",
     "oom_fallback_simple",
     "oom_max_attempts",
+    # Per-model quantization presets
+    "quant_preset",
+    "list_quant_presets",
+    "export_quant_preset",
 }
 
 LEARNED_ROUNDING_ARGS = {
@@ -434,6 +438,17 @@ class MultiHelpArgumentParser(argparse.ArgumentParser):
         ]
         for action in self._all_actions:
             if self._get_dest_name(action) in oom_args:
+                line = self._format_action_help(action)
+                if line:
+                    print(line)
+
+        print()
+        print("Per-Model Quantization Presets:")
+        print("-" * 40)
+
+        preset_args = ["quant_preset", "list_quant_presets", "export_quant_preset"]
+        for action in self._all_actions:
+            if self._get_dest_name(action) in preset_args:
                 line = self._format_action_help(action)
                 if line:
                     print(line)

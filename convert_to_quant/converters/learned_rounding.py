@@ -56,6 +56,7 @@ class LearnedRoundingConverter(BaseLearnedConverter):
         lora_ar_threshold: float = 0.0,
         convrot: bool = False,
         convrot_group_size: int = 256,
+        convrot_max_group_size: Optional[int] = None,
         dynamic_convrot: bool = False,
         primary_int8_convrot_compat: bool = False,
         scale_optimization: str = "fixed",
@@ -70,6 +71,7 @@ class LearnedRoundingConverter(BaseLearnedConverter):
             target_format: Target format ("fp8" or "int8")
             convrot: Enable Hadamard rotation for INT8 row-wise quantization
             convrot_group_size: Group size for ConvRot (default 256)
+            convrot_max_group_size: Optional upper bound on dynamic ConvRot group size
             scale_optimization: Scale optimization mode (default "fixed")
             **kwargs: All other args passed to BaseLearnedConverter
         """
@@ -82,6 +84,7 @@ class LearnedRoundingConverter(BaseLearnedConverter):
         self.target_format = target_format
         self.convrot = convrot
         self.convrot_group_size = convrot_group_size
+        self.convrot_max_group_size = convrot_max_group_size
         self.dynamic_convrot = dynamic_convrot
         self.primary_int8_convrot_compat = primary_int8_convrot_compat
         self.last_primary_convrot_group_size: Optional[int] = None
@@ -971,7 +974,11 @@ class LearnedRoundingConverter(BaseLearnedConverter):
         if self.convrot and self.scaling_mode == "row":
             if self.dynamic_convrot:
                 from ..utils.convrot import find_max_compatible_group_size
-                layer_group_size = find_max_compatible_group_size(N, min_group_size=self.convrot_group_size)
+                layer_group_size = find_max_compatible_group_size(
+                    N,
+                    min_group_size=self.convrot_group_size,
+                    max_group_size=self.convrot_max_group_size,
+                )
             elif self.primary_int8_convrot_compat:
                 from ..utils.convrot import resolve_int8_convrot_group_size
                 layer_group_size = resolve_int8_convrot_group_size(N, self.convrot_group_size)

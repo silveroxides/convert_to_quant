@@ -239,3 +239,33 @@ def test_run_conversion_minimal_namespace_compatibility():
     with pytest.raises(SystemExit) as exc_info:
         run_conversion(minimal_ns, parser)
     assert exc_info.value.code == 2
+
+
+def test_quant_preset_cli_flags_and_actions(capsys):
+    import os
+    import tempfile
+
+    from convert_to_quant.config.layer_config import load_layer_config
+
+    assert {"quant_preset", "list_quant_presets", "export_quant_preset"}.issubset(ADVANCED_ARGS)
+
+    parser = get_parser()
+    with pytest.raises(SystemExit) as exc_info:
+        parser.parse_args(["--list-quant-presets"])
+    assert exc_info.value.code == 0
+    list_out = capsys.readouterr().out
+    assert "boogu_fp8_scaled" in list_out
+    assert "ideogram4_nvfp4_mixed" in list_out
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        out_json = os.path.join(tmp_dir, "boogu.json")
+        with pytest.raises(SystemExit) as exc_info:
+            parser.parse_args(["--export-quant-preset", "boogu_fp8_scaled", out_json])
+        assert exc_info.value.code == 0
+        loaded = load_layer_config(out_json)
+        assert loaded["_default"]["format"] == "float8_e4m3fn"
+
+        args = parser.parse_args(["-i", "model.safetensors", "--quant-preset", "boogu_fp8_scaled", "--layer-config", out_json])
+        with pytest.raises(SystemExit) as exc_info:
+            run_conversion(args, parser)
+        assert exc_info.value.code == 2

@@ -139,13 +139,18 @@ def resolve_int8_convrot_group_size(
     return None
 
 
-def find_max_compatible_group_size(in_features: int, min_group_size: int = 256) -> int | None:
-    """Find the largest power of 4 group size >= min_group_size that divides in_features."""
-    if in_features < min_group_size:
+def find_max_compatible_group_size(
+    in_features: int,
+    min_group_size: int = 256,
+    max_group_size: int | None = None,
+) -> int | None:
+    """Find the largest power of 4 group size in [min_group_size, max_group_size] that divides in_features."""
+    upper = min(in_features, max_group_size) if max_group_size is not None else in_features
+    if upper < min_group_size:
         return None
 
     import math
-    max_k = int(math.log(in_features, 4))
+    max_k = int(math.log(upper, 4))
     group_size = 4**max_k
 
     while group_size >= min_group_size:

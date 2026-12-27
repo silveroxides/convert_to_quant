@@ -6,9 +6,8 @@ Provides a consistent interface for tensor loading regardless of mode.
 
 import gc
 import json
-import mmap
 import struct
-from typing import Dict, Optional
+from typing import Dict
 
 import torch
 from safetensors import safe_open
@@ -33,12 +32,13 @@ class UnifiedSafetensorsLoader:
                 loader.mark_processed(key)  # Frees memory in low_memory mode
     """
 
-    def __init__(self, filename: str, low_memory: bool = False):
+    def __init__(self, filename: str, low_memory: bool = False, quiet: bool = False):
         """Initialize the loader.
 
         Args:
             filename: Path to safetensors file
             low_memory: If True, use streaming mode; if False, preload all tensors
+            quiet: If True, suppress loader initialization banner prints (e.g. internal calib cache reads)
         """
         self.filename = filename
         self.low_memory = low_memory
@@ -56,16 +56,18 @@ class UnifiedSafetensorsLoader:
             self._all_keys = [k for k in self._header.keys() if k != "__metadata__"]
             # Extract metadata from header (safetensors stores it under __metadata__ key)
             self._metadata = self._header.get("__metadata__", {})
-            print(f"Low-memory mode: found {len(self._all_keys)} tensors (streaming)")
+            if not quiet:
+                print(f"Low-memory mode: found {len(self._all_keys)} tensors (streaming)")
         else:
             # Standard mode: preload all tensors
             with safe_open(filename, framework="pt", device="cpu") as f:
                 self._metadata = f.metadata() or {}
                 self._all_keys = list(f.keys())
-                print(f"Loading {len(self._all_keys)} tensors from source file...")
+                if not quiet:
+                    print(f"Loading {len(self._all_keys)} tensors from source file...")
                 from tqdm import tqdm
 
-                for key in tqdm(self._all_keys, desc="Loading tensors"):
+                for key in tqdm(self._all_keys, desc="Loading tensors", disable=quiet):
                     self._tensors[key] = f.get_tensor(key)
 
     def __enter__(self):
@@ -170,7 +172,18 @@ class UnifiedSafetensorsLoader:
     @staticmethod
     def _get_torch_dtype(dtype_str: str) -> torch.dtype:
         """Map safetensors dtype string to torch dtype."""
-        dtype_map = {"F64": torch.float64, "F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16, "I64": torch.int64, "I32": torch.int32, "I16": torch.int16, "I8": torch.int8, "U8": torch.uint8, "BOOL": torch.bool}
+        dtype_map = {
+            "F64": torch.float64,
+            "F32": torch.float32,
+            "F16": torch.float16,
+            "BF16": torch.bfloat16,
+            "I64": torch.int64,
+            "I32": torch.int32,
+            "I16": torch.int16,
+            "I8": torch.int8,
+            "U8": torch.uint8,
+            "BOOL": torch.bool
+        }
         if hasattr(torch, "float8_e5m2"):
             dtype_map["F8_E5M2"] = torch.float8_e5m2
         if hasattr(torch, "float8_e4m3fn"):

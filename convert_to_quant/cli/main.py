@@ -14,7 +14,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
-from ..config.layer_config import generate_config_template, load_layer_config
+from ..config.layer_config import MODEL_QUANT_PRESETS, export_quant_preset, format_quant_presets_table, generate_config_template, load_layer_config, load_quant_preset
 from ..constants import DEFAULT_CHUNK_ELEM_BUDGET, MODEL_FILTERS, TARGET_FP8_DTYPE
 from ..formats.format_migration import convert_fp8_scaled_to_comfy_quant
 from ..formats.fp8_conversion import convert_to_fp8_scaled
@@ -81,6 +81,29 @@ def extract_filter_flags(args) -> dict:
 
 
 from ..utils.logging import setup_logging
+
+
+class _ListQuantPresetsAction(argparse.Action):
+    """Print built-in per-model quantization presets and exit before -i/--input validation."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        print(format_quant_presets_table())
+        parser.exit(0)
+
+
+class _ExportQuantPresetAction(argparse.Action):
+    """Export a built-in quantization preset to JSON and exit before -i/--input validation."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        preset_name = values[0]
+        out_path = values[1] if len(values) > 1 else f"{preset_name.strip().lower()}_layer_config.json"
+        try:
+            written = export_quant_preset(preset_name, out_path)
+        except ValueError as exc:
+            parser.error(str(exc))
+            return
+        print(f"Exported quantization preset '{preset_name}' to {written}")
+        parser.exit(0)
 
 
 def get_parser() -> MultiHelpArgumentParser:
@@ -497,6 +520,33 @@ In JSON, backslashes must be doubled (\\\\. for literal dot). See DEVELOPMENT.md
         "--fullmatch", action="store_true", dest="layer_config_fullmatch", help=
         "Use re.fullmatch instead of re.search for --layer-config patterns. With fullmatch, patterns must match the entire layer name (use .* for wildcards)."
     )
+    parser.add_argument(
+        "--quant-preset",
+        "--quant_preset",
+        type=str,
+        default=None,
+        choices=sorted(MODEL_QUANT_PRESETS.keys()),
+        dest="quant_preset",
+        help=
+        "Apply a verified built-in per-model, per-format quantization preset (dedicated path; does not alter existing model filter flags). See --list-quant-presets.",
+    )
+    parser.add_argument(
+        "--list-quant-presets",
+        "--list_quant_presets",
+        nargs=0,
+        action=_ListQuantPresetsAction,
+        dest="list_quant_presets",
+        help="List all built-in --quant-preset configurations and exit.",
+    )
+    parser.add_argument(
+        "--export-quant-preset",
+        "--export_quant_preset",
+        nargs="+",
+        metavar=("PRESET", "OUTPUT_JSON"),
+        action=_ExportQuantPresetAction,
+        dest="export_quant_preset",
+        help="Export a built-in --quant-preset configuration to an editable --layer-config JSON file and exit.",
+    )
 
     # Dry run / template generation
     parser.add_argument(
@@ -647,6 +697,11 @@ def run_conversion(args, parser: Optional[argparse.ArgumentParser] = None):
         parser.error("--oom-max-attempts must be >= 1.")
     if no_row_chunking and ((chunk_budget is not None and chunk_budget > 0) or row_chunk_size is not None):
         parser.error("--no-row-chunking cannot be combined with --chunk-budget > 0 or --row-chunk-size.")
+    quant_preset = getattr(args, "quant_preset", None)
+    if quant_preset and getattr(args, "layer_config", None):
+        parser.error("--quant-preset cannot be combined with --layer-config (use --export-quant-preset to customize).")
+    if quant_preset:
+        args.comfy_quant = True
     if (oom_fallback_simple or oom_fallback_device != "cpu") and not oom_cpu_fallback:
         parser.error("--oom-fallback-simple and --oom-fallback-device require --oom-cpu-fallback.")
     if oom_cpu_fallback:
@@ -724,7 +779,7 @@ def run_conversion(args, parser: Optional[argparse.ArgumentParser] = None):
     # Handle NVFP4 quantization mode (separate workflow OR unified if mixing formats)
     if args.nvfp4:
         # Check if we need mixed format support
-        needs_mixing = args.custom_type or args.fallback
+        needs_mixing = args.custom_type or args.fallback or getattr(args, "layer_config", None) or quant_preset
 
         if needs_mixing:
             # Route through unified path for mixed format support
@@ -852,7 +907,7 @@ def run_conversion(args, parser: Optional[argparse.ArgumentParser] = None):
     # Handle MXFP8 quantization mode (separate workflow OR unified if mixing formats)
     if args.mxfp8:
         # Check if we need mixed format support
-        needs_mixing = args.custom_type or args.fallback
+        needs_mixing = args.custom_type or args.fallback or getattr(args, "layer_config", None) or quant_preset
 
         if needs_mixing:
             # Route through unified path for mixed format support
@@ -951,7 +1006,7 @@ def run_conversion(args, parser: Optional[argparse.ArgumentParser] = None):
 
     # Handle INT4 ConvRot W4A4 quantization mode
     if args.int4:
-        needs_mixing = args.custom_type or args.fallback or args.layer_config
+        needs_mixing = args.custom_type or args.fallback or getattr(args, "layer_config", None) or quant_preset
         if needs_mixing:
             print("INT4 with custom/fallback/layer_config: using unified quantization path")
             if not args.output:
@@ -1027,7 +1082,7 @@ def run_conversion(args, parser: Optional[argparse.ArgumentParser] = None):
 
     # Handle W4A8 (asym_w4a8_int8) ConvRot quantization mode
     if args.w4a8:
-        needs_mixing = args.custom_type or args.fallback or args.layer_config
+        needs_mixing = args.custom_type or args.fallback or getattr(args, "layer_config", None) or quant_preset
         if needs_mixing:
             print("W4A8 with custom/fallback/layer_config: using unified quantization path")
             if not args.output:
@@ -1105,7 +1160,7 @@ def run_conversion(args, parser: Optional[argparse.ArgumentParser] = None):
 
     # Handle W6A8 (w6a8_int8) ConvRot quantization mode
     if args.w6a8:
-        needs_mixing = args.custom_type or args.fallback or args.layer_config
+        needs_mixing = args.custom_type or args.fallback or getattr(args, "layer_config", None) or quant_preset
         if needs_mixing:
             print("W6A8 with custom/fallback/layer_config: using unified quantization path")
             if not args.output:
@@ -1355,7 +1410,10 @@ def run_conversion(args, parser: Optional[argparse.ArgumentParser] = None):
         has_filters = any(filter_flags.values())
         has_custom = bool(args.custom_layers)
         mixed_suffix = "mixed" if (has_filters or has_custom) else ""
-        output_file = f"{base}_{prefix}{format_str}{mixed_suffix}{scaling_str}.safetensors"
+        if quant_preset:
+            output_file = f"{base}_{quant_preset}.safetensors"
+        else:
+            output_file = f"{base}_{prefix}{format_str}{mixed_suffix}{scaling_str}.safetensors"
     else:
         output_file = args.output
 
@@ -1373,8 +1431,10 @@ def run_conversion(args, parser: Optional[argparse.ArgumentParser] = None):
 
     # Load layer config if specified
     layer_config_data = None
-    if args.layer_config:
+    if getattr(args, "layer_config", None):
         layer_config_data = load_layer_config(args.layer_config)
+    elif quant_preset:
+        layer_config_data = load_quant_preset(quant_preset)
 
     # Call convert_to_fp8_scaled with explicit args (no **kwargs footgun)
     # Determine primary_format for NVFP4/MXFP8 mixed mode (when they fall through here)
@@ -1385,9 +1445,9 @@ def run_conversion(args, parser: Optional[argparse.ArgumentParser] = None):
         primary_format = "w4a8"
     elif args.w6a8:
         primary_format = "w6a8"
-    elif args.nvfp4 and (args.custom_type or args.fallback):
+    elif args.nvfp4 and (args.custom_type or args.fallback or getattr(args, "layer_config", None) or quant_preset):
         primary_format = "nvfp4"
-    elif args.mxfp8 and (args.custom_type or args.fallback):
+    elif args.mxfp8 and (args.custom_type or args.fallback or getattr(args, "layer_config", None) or quant_preset):
         primary_format = "mxfp8"
 
     convert_to_fp8_scaled(
