@@ -256,6 +256,7 @@ def test_quant_preset_cli_flags_and_actions(capsys):
     list_out = capsys.readouterr().out
     assert "boogu_fp8_scaled" in list_out
     assert "ideogram4_nvfp4_mixed" in list_out
+    assert "qwen38_27b_wxa8_gptq" in list_out
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         out_json = os.path.join(tmp_dir, "boogu.json")
@@ -269,3 +270,25 @@ def test_quant_preset_cli_flags_and_actions(capsys):
         with pytest.raises(SystemExit) as exc_info:
             run_conversion(args, parser)
         assert exc_info.value.code == 2
+
+
+def test_w3a8_and_w5a8_cli_flags_and_choices():
+    parser = get_parser()
+
+    defaults = parser.parse_args(["-i", "model.safetensors"])
+    assert defaults.w3a8 is False
+    assert defaults.w5a8 is False
+
+    w3_args = parser.parse_args(["-i", "model.safetensors", "--w3a8"])
+    assert w3_args.w3a8 is True
+    assert w3_args.w5a8 is False
+
+    w5_args = parser.parse_args(["-i", "model.safetensors", "--w5a8"])
+    assert w5_args.w5a8 is True
+    assert w5_args.w3a8 is False
+
+    for fmt in ("w3a8", "w5a8"):
+        fb_args = parser.parse_args(["-i", "model.safetensors", "--fallback", fmt])
+        assert fb_args.fallback == fmt
+        ct_args = parser.parse_args(["-i", "model.safetensors", "--custom-type", fmt])
+        assert ct_args.custom_type == fmt

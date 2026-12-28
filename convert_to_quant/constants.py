@@ -575,6 +575,13 @@ W6A8_DEFAULT_GROUP_SIZE = 16  # Default per-group s_rel size (must be >= 16 and 
 W6A8_DEFAULT_CONVROT_GROUP_SIZE = 256  # Default ConvRot Hadamard rotation group size
 W6A8_SCALE_REL_DTYPE = torch.float8_e4m3fn  # Per-group relative scale dtype (required for fast CUDA paths)
 
+# W5A8 (5-bit uniform ConvRot weights, INT8 activations) constants
+TARGET_W5A8_DTYPE = torch.int8  # Packed format: K/2 low-nibble + K/8 high-1-bit bytes per row
+W5A8_LEVELS = 15  # Symmetric uniform integer levels [-15, 15], stored as q + 16 in [1, 31]
+W5A8_DEFAULT_GROUP_SIZE = 16  # Default per-group s_rel size (must be >= 16 and multiple of 16)
+W5A8_DEFAULT_CONVROT_GROUP_SIZE = 256  # Default ConvRot Hadamard rotation group size
+W5A8_SCALE_REL_DTYPE = torch.float8_e4m3fn  # Per-group relative scale dtype (required for fast CUDA paths)
+
 # W4A8 (4-bit asymmetric codebook ConvRot weights, INT8 activations) constants
 TARGET_W4A8_DTYPE = torch.int8  # Packed format: 2 unsigned 4-bit codebook indices per byte
 W4A8_CODEBOOK_SIZE = 16  # 4-bit asymmetric codebook (16 float32 levels)
@@ -603,6 +610,27 @@ W4A8_DEFAULT_CODEBOOK = (
 W4A8_DEFAULT_GROUP_SIZE = 16  # Default per-group s_rel size (must be >= 16 and multiple of 16)
 W4A8_DEFAULT_CONVROT_GROUP_SIZE = 256  # Default ConvRot Hadamard rotation group size
 W4A8_SCALE_REL_DTYPE = torch.float8_e4m3fn  # Per-group relative scale dtype (required for fast CUDA paths)
+
+# W3A8 (3-bit asymmetric codebook ConvRot weights, INT8 activations) constants
+TARGET_W3A8_DTYPE = torch.int8  # Packed format: K/4 low-2-bit + K/8 high-1-bit bytes per row
+W3A8_CODEBOOK_SIZE = 8  # 3-bit asymmetric codebook (8 float32 levels)
+W3A8_GATE_KURTOSIS = -0.1  # Excess kurtosis threshold for default vs Lloyd-Max fitted codebook
+W3A8_KURTOSIS_SAMPLE = 1 << 19  # Max sample size for kurtosis gate
+W3A8_CODEBOOK_SAMPLE_ELEMS = 1 << 22  # Max sample size for codebook fitting
+W3A8_ALS_ITERS = 2  # Alternating least squares refinement iterations
+W3A8_DEFAULT_CODEBOOK = (
+    -0.923975,
+    -0.594572,
+    -0.336347,
+    -0.109145,
+    0.109145,
+    0.336347,
+    0.594572,
+    0.923975,
+)
+W3A8_DEFAULT_GROUP_SIZE = 16  # Default per-group s_rel size (must be >= 16 and multiple of 16)
+W3A8_DEFAULT_CONVROT_GROUP_SIZE = 256  # Default ConvRot Hadamard rotation group size
+W3A8_SCALE_REL_DTYPE = torch.float8_e4m3fn  # Per-group relative scale dtype (required for fast CUDA paths)
 
 # Streaming chunk element budget (~4M elements, ~16 MB FP32 buffer per chunk)
 # Used to cap peak host/device working set across all converters on massive layers
@@ -665,8 +693,12 @@ VALID_QUANT_FORMATS = {
     "convrot_w4a4",  # ComfyUI metadata format name
     "w6a8_int8",  # W6A8 uniform 6-bit ConvRot quantization (ComfyUI format name)
     "w6a8",  # Alias for w6a8_int8
+    "w5a8_int8",  # W5A8 uniform 5-bit ConvRot quantization (ComfyUI format name)
+    "w5a8",  # Alias for w5a8_int8
     "asym_w4a8_int8",  # W4A8 asymmetric 4-bit codebook ConvRot quantization (ComfyUI format name)
     "w4a8",  # Alias for asym_w4a8_int8
+    "w3a8_int8",  # W3A8 asymmetric 3-bit codebook ConvRot quantization (ComfyUI format name)
+    "w3a8",  # Alias for w3a8_int8
     "nvfp4",  # NVIDIA FP4 E2M1 block quantization
     "mxfp8",  # Microscaling FP8 block quantization
     "hybrid_mxfp8",  # Hybrid MXFP8 (MXFP8 + tensorwise fallback)

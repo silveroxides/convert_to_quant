@@ -22,7 +22,14 @@ from .tensor_utils import dict_to_tensor, normalize_tensorwise_scales, tensor_to
 # Note: "mxfp8" (32) and "nvfp4" (16) use ComfyUI quant_ops.py fixed block sizes /
 # optional block_size (while standalone mxfp8_conversion.py / nvfp4_conversion.py
 # emit "group_size" + "orig_shape" directly and fp8_conversion.py meta_entry records "group_size").
-BLOCK_BASED_FORMATS = ("int8_blockwise", "float8_e4m3fn_blockwise", "w6a8_int8", "asym_w4a8_int8")
+BLOCK_BASED_FORMATS = (
+    "int8_blockwise",
+    "float8_e4m3fn_blockwise",
+    "w6a8_int8",
+    "w5a8_int8",
+    "asym_w4a8_int8",
+    "w3a8_int8",
+)
 
 
 def extract_comfy_quant_dicts(source: Any) -> Dict[str, dict]:
@@ -62,7 +69,8 @@ def create_comfy_quant_tensor(
 
     Args:
         format_type: One of "float8_e4m3fn", "float8_e4m3fn_rowwise", "float8_e4m3fn_blockwise",
-                     "int8_tensorwise", "int8_blockwise", "convrot_w4a4", "w6a8_int8", or "asym_w4a8_int8"
+                     "int8_tensorwise", "int8_blockwise", "convrot_w4a4", "w6a8_int8", "w5a8_int8",
+                     "asym_w4a8_int8", or "w3a8_int8"
                      (note: "mxfp8" (32) and "nvfp4" (16) use ComfyUI quant_ops.py fixed block sizes /
                      optional block_size, while standalone mxfp8_conversion.py / nvfp4_conversion.py
                      emit "group_size" + "orig_shape" directly and fp8_conversion.py meta_entry records "group_size")
@@ -91,7 +99,9 @@ def create_comfy_quant_tensor(
         comfy_quant["convrot"] = True
         if convrot_groupsize is not None:
             comfy_quant["convrot_groupsize"] = convrot_groupsize
-    elif convrot_groupsize is not None and format_type in ("w6a8_int8", "asym_w4a8_int8", "convrot_w4a4"):
+    elif convrot_groupsize is not None and format_type in (
+        "w6a8_int8", "w5a8_int8", "asym_w4a8_int8", "w3a8_int8", "convrot_w4a4"
+    ):
         comfy_quant["convrot_groupsize"] = convrot_groupsize
 
     if per_row is True:
