@@ -486,6 +486,397 @@ class BaseLearnedConverter(ABC):
                 return (best_loss - current_loss) > self.lr_threshold
         return current_loss < best_loss
 
+    def _step_lr_schedule(
+        self,
+        *,
+        schedule_name: str,
+        curr_lr: float,
+        improved: bool,
+        prev_worse_counter: int,
+        worse_loss_counter: int,
+        plateau_counter: int,
+        cooldown_counter: int,
+        iteration: int,
+        tensor_shape: Tuple[int, int],
+        effective_patience: int,
+        effective_factor: float,
+        effective_cooldown: int,
+        prodigy_warmup: bool,
+        optimizer: Optional[torch.optim.Optimizer] = None,
+    ) -> Tuple[float, int, int, int]:
+        """Advance learning rate and stall/plateau counters for exponential, plateau, or adaptive schedules."""
+        if schedule_name not in ("exponential", "plateau", "adaptive", "cosine"):
+            raise ValueError(f"Unsupported lr_schedule '{schedule_name}'. Expected one of: adaptive, exponential, plateau.")
+
+        if prodigy_warmup:
+            return curr_lr, 0, 0, cooldown_counter
+
+        if improved:
+            plateau_counter = 0
+            if schedule_name not in ("adaptive", "cosine") or self.lr_adaptive_mode == "simple-reset":
+                worse_loss_counter = 0
+        else:
+            worse_loss_counter += 1
+            plateau_counter += 1
+
+        lr_updated = False
+        if schedule_name == "exponential":
+            new_lr = max(curr_lr * self.lr_gamma, self.lr_min)
+            lr_updated = new_lr != curr_lr
+            curr_lr = new_lr
+        elif schedule_name == "plateau":
+            if cooldown_counter > 0:
+                cooldown_counter -= 1
+                plateau_counter = 0
+            elif plateau_counter >= effective_patience:
+                if curr_lr > self.lr_min:
+                    curr_lr = max(curr_lr * effective_factor, self.lr_min)
+                    lr_updated = True
+                    cooldown_counter = effective_cooldown
+                plateau_counter = 0
+        else:  # "adaptive" (or programmatic "cosine" alias)
+            counter_for_update = prev_worse_counter if improved else worse_loss_counter
+            adaptive_min_lr = self.early_stop_lr if self.early_stop_lr > 0 else self.lr_min
+            small_mult = self.lr_small_mult if self.lr_small_mult is not None else 1.0
+            curr_lr, lr_updated = self._adaptive_lr_update_cosine(
+                curr_lr,
+                improved,
+                counter_for_update,
+                iteration,
+                tensor_shape,
+                min_lr=adaptive_min_lr,
+                small_mult=small_mult,
+            )
+            if improved and self.lr_adaptive_mode == "no-reset":
+                worse_loss_counter = 0
+
+        if lr_updated and optimizer is not None:
+            for pg in optimizer.param_groups:
+                pg["lr"] = curr_lr
+
+        return curr_lr, worse_loss_counter, plateau_counter, cooldown_counter
+
+    def _optimize_grouped_int8_adaround(
+        self,
+        *,
+        W_rot: torch.Tensor,
+        unsigned_codes: torch.Tensor,
+        s_rel: torch.Tensor,
+        s_channel: torch.Tensor,
+        level_table: torch.Tensor,
+        X_rot: torch.Tensor,
+        Y_ref: torch.Tensor,
+        group_size: int,
+        code_offset: int,
+        scale_dtype: torch.dtype,
+        desc_tag: str,
+        joint_scales: bool = False,
+        num_iter_override: Optional[int] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """SVD-guided Grid-Level AdaRound over exact ComfyUI INT8 levels for grouped-INT8 formats.
+
+        Uses O(M*N) searchsorted bracketing, Nagel et al. rectified sigmoid (gamma=-0.1, zeta=1.1)
+        with beta annealing (20 -> 2), stationary pre-step hard-discretized best_V selection,
+        all 4 CLI optimizers (prodigy, adamw/radam with weight_decay=0, RMS-normalized original),
+        all 3 CLI LR schedules (plateau, exponential, adaptive), and optional STE joint scales.
+        """
+        from torch.optim import AdamW, RAdam
+        from tqdm import tqdm
+
+        from ..constants import COMPUTE_DTYPE, SCALE_DTYPE
+        from ..utils.convrot import _w6a8_grid_levels
+        from ..utils.logging import info, verbose
+
+        if self.optimizer_choice not in ("original", "adamw", "radam", "prodigy"):
+            raise ValueError(
+                f"Unsupported optimizer '{self.optimizer_choice}'. Expected one of: original, adamw, radam, prodigy."
+            )
+        schedule_name = self.lr_schedule
+        if schedule_name not in ("exponential", "plateau", "adaptive", "cosine"):
+            raise ValueError(f"Unsupported lr_schedule '{schedule_name}'. Expected one of: adaptive, exponential, plateau.")
+
+        M, N = W_rot.shape
+        groups = N // group_size
+        num_levels = int(level_table.numel())
+        total_iters = max(1, int(num_iter_override if num_iter_override is not None else self.num_iter))
+
+        U_k, Vh_k, _ = self._compute_svd_components(W_rot, verbose=True)
+
+        lt = level_table.to(device=self.device, dtype=torch.float32)
+        levels = _w6a8_grid_levels(lt, s_rel).contiguous()  # [M, groups, num_levels]
+        s_channel_2d = s_channel.view(-1, 1).to(device=self.device, dtype=COMPUTE_DTYPE).clamp_min(1e-12)
+        target = (W_rot / s_channel_2d).view(M, groups, group_size).contiguous()
+
+        # O(M*N) exact bracketing via searchsorted (avoids [M, N, num_levels] allocation)
+        pos = torch.searchsorted(
+            levels.reshape(M * groups, num_levels),
+            target.reshape(M * groups, group_size),
+            right=True,
+        )
+        idx_lo = (pos - 1).clamp(0, num_levels - 2).view(M, groups, group_size)
+        idx_hi = idx_lo + 1
+        del pos
+
+        val_lo = torch.gather(levels, 2, idx_lo)
+        val_hi = torch.gather(levels, 2, idx_hi)
+        val_diff = val_hi - val_lo
+        active_mask = (val_diff > 0).view(M, N)
+        if not bool(active_mask.any().item()):
+            self._cleanup_tensors(U_k, Vh_k, levels, target, val_lo, val_hi, val_diff)
+            return unsigned_codes, s_rel, s_channel
+
+        # Baseline RTN metrics on exact ComfyUI INT8 grid
+        with torch.no_grad():
+            init_idx = (unsigned_codes.long() - code_offset).clamp(0, num_levels - 1).view(M, groups, group_size)
+            init_grid = torch.gather(levels, 2, init_idx).view(M, N)
+            init_W_rounded = init_grid * s_channel_2d
+            init_mse_val = torch.nn.functional.mse_loss(X_rot @ init_W_rounded.T, Y_ref).item()
+            init_svd_val = torch.linalg.norm(U_k.T @ (init_W_rounded - W_rot) @ Vh_k.T).item()
+            del init_idx, init_grid, init_W_rounded
+
+        if init_mse_val <= 1e-12:
+            self._cleanup_tensors(U_k, Vh_k, levels, target, val_lo, val_hi, val_diff)
+            return unsigned_codes, s_rel, s_channel
+
+        # Rectified sigmoid initialization (Nagel et al., ICML 2020): gamma=-0.1, zeta=1.1
+        gamma_stretch, zeta_stretch = -0.1, 1.1
+        stretch_span = zeta_stretch - gamma_stretch  # 1.2
+        frac = ((target - val_lo) / val_diff.clamp_min(1e-6)).clamp(1e-4, 1.0 - 1e-4)
+        frac = torch.where(val_diff > 0, frac, torch.full_like(frac, 1e-4))
+        V = (-torch.log(stretch_span / (frac - gamma_stretch) - 1.0)).detach().clone().requires_grad_(True)
+        del target, frac
+
+        val_lo_flat = val_lo.view(M, N)
+        val_hi_flat = val_hi.view(M, N)
+        val_diff_flat = val_diff.view(M, N)
+        del levels, val_lo, val_hi, val_diff
+
+        params = [V]
+        s_rel_param = None
+        s_ch_param = None
+        lv_lo = None
+        lv_hi = None
+        if joint_scales:
+            lv_lo = lt[idx_lo]
+            lv_hi = lt[idx_hi]
+            s_rel_param = (
+                s_rel.to(device=self.device, dtype=COMPUTE_DTYPE).clamp_min(1e-8).detach().clone().requires_grad_(True)
+            )
+            s_ch_param = (
+                s_channel.to(device=self.device, dtype=COMPUTE_DTYPE).clamp_min(1e-8).detach().clone().requires_grad_(True)
+            )
+            params.extend([s_rel_param, s_ch_param])
+
+        curr_lr = self.lr
+        if self.optimizer_choice == "adamw":
+            optimizer = AdamW(params, lr=curr_lr, weight_decay=0.0)
+        elif self.optimizer_choice == "radam":
+            optimizer = RAdam(params, lr=curr_lr, weight_decay=0.0)
+        elif self.optimizer_choice == "prodigy":
+            from prodigyplus.prodigy_plus_schedulefree import ProdigyPlusScheduleFree
+
+            optimizer = ProdigyPlusScheduleFree(params, lr=curr_lr, use_schedulefree=False, use_speed=self.use_speed)
+        else:
+            optimizer = None  # Scale-invariant RMS-normalized manual GD ("original")
+
+        effective_patience, effective_factor, effective_cooldown = self._compute_shape_aware_plateau_params(M, N)
+        decay_factor = effective_factor if schedule_name == "plateau" else (self.lr_factor if self.lr_factor < 1.0 else 0.95)
+        decay_factor = min(max(decay_factor, 1e-4), 0.9999)
+        window_size = max(5, int(2.5 / (1.0 - decay_factor)))
+        loss_span_threshold = self.early_stop_loss / (1.0 - decay_factor)
+
+        best_hard_loss = float("inf")
+        best_V = V.detach().clone()
+        best_s_rel = s_rel
+        best_s_channel = s_channel
+        best_converged_ratio = 0.0
+        worse_loss_counter = 0
+        plateau_counter = 0
+        cooldown_counter = 0
+        hard_loss_history = []
+        use_svd = init_svd_val > 1e-8
+        inv_init_mse = 1.0 / max(init_mse_val, 1e-12)
+        inv_init_svd = (1.0 / init_svd_val) if use_svd else 0.0
+
+        def _eval_hard(cur_v: torch.Tensor, cur_lo: torch.Tensor, cur_hi: torch.Tensor, cur_sc: torch.Tensor) -> float:
+            with torch.no_grad():
+                W_h = torch.where(cur_v.view(M, N) > 0, cur_hi, cur_lo) * cur_sc
+                h_mse = torch.nn.functional.mse_loss(X_rot @ W_h.T, Y_ref).item() * inv_init_mse
+                if use_svd:
+                    h_svd = torch.linalg.norm(U_k.T @ (W_h - W_rot) @ Vh_k.T).item() * inv_init_svd
+                    return h_mse + 0.01 * h_svd
+                return h_mse
+
+        pbar = tqdm(
+            range(total_iters),
+            desc=f"    Optimizing (AdaRound-{desc_tag}-{self.optimizer_choice}-{schedule_name})",
+            leave=False,
+            dynamic_ncols=True,
+        )
+
+        for i in pbar:
+            if optimizer is not None:
+                optimizer.zero_grad()
+            else:
+                for p in params:
+                    if p.grad is not None:
+                        p.grad.zero_()
+
+            h_V = torch.clamp(torch.sigmoid(V) * stretch_span + gamma_stretch, 0.0, 1.0).view(M, N)
+            if joint_scales:
+                if scale_dtype == torch.float8_e4m3fn:
+                    sr_c = s_rel_param.clamp(1e-8, 448.0)
+                    sr_q = sr_c.to(torch.float8_e4m3fn).float()
+                    sr_ste = sr_q.detach() + (sr_c - sr_c.detach())
+                else:
+                    sr_ste = s_rel_param.clamp_min(1e-8)
+                raw_lo = (lv_lo * sr_ste.unsqueeze(-1)).clamp(-127.0, 127.0)
+                raw_hi = (lv_hi * sr_ste.unsqueeze(-1)).clamp(-127.0, 127.0)
+                cur_lo_ste = (raw_lo.round().detach() + (raw_lo - raw_lo.detach())).view(M, N)
+                cur_hi_ste = (raw_hi.round().detach() + (raw_hi - raw_hi.detach())).view(M, N)
+                cur_sc_ste = s_ch_param.clamp_min(1e-8).view(-1, 1)
+                W_dequant = (cur_lo_ste + h_V * (cur_hi_ste - cur_lo_ste)) * cur_sc_ste
+                cur_lo_eval = raw_lo.round().detach().view(M, N)
+                cur_hi_eval = raw_hi.round().detach().view(M, N)
+                cur_sc_eval = cur_sc_ste.detach()
+            else:
+                W_dequant = (val_lo_flat + h_V * val_diff_flat) * s_channel_2d
+                cur_lo_eval = val_lo_flat
+                cur_hi_eval = val_hi_flat
+                cur_sc_eval = s_channel_2d
+
+            # Stationary pre-step hard-discretized evaluation (eliminates moving-target lock & post-step lag)
+            hard_loss = _eval_hard(V.detach(), cur_lo_eval, cur_hi_eval, cur_sc_eval)
+            with torch.no_grad():
+                converged_ratio = ((h_V <= 0.05) | (h_V >= 0.95))[active_mask].float().mean().item()
+
+            prev_worse_counter = worse_loss_counter
+            improved = self._check_improvement(hard_loss, best_hard_loss)
+            if improved:
+                best_hard_loss = hard_loss
+                best_V = V.detach().clone()
+                best_converged_ratio = converged_ratio
+                if joint_scales:
+                    sr_out = s_rel_param.detach().clamp(1e-8, 448.0 if scale_dtype == torch.float8_e4m3fn else 1e30)
+                    best_s_rel = sr_out.to(scale_dtype).contiguous()
+                    best_s_channel = s_ch_param.detach().clamp_min(1e-8).to(SCALE_DTYPE).contiguous()
+
+            # Protect Prodigy d-estimation warmup (i < 50) and RAdam variance-rectification warmup
+            # (rho_t <= 4 for t <= 4 and small r_t through t = 15) from premature LR decay / early stop.
+            prodigy_warmup = (self.optimizer_choice == "prodigy" and i < 50) or (self.optimizer_choice == "radam" and i < 15)
+            hard_loss_history.append(hard_loss)
+            if len(hard_loss_history) > window_size:
+                hard_loss_history.pop(0)
+
+            if (
+                not prodigy_warmup and converged_ratio >= 0.90 and len(hard_loss_history) == window_size
+                and (max(hard_loss_history) - min(hard_loss_history)) < loss_span_threshold
+            ):
+                verbose(
+                    f"\n      - Discretization early stop: {converged_ratio * 100:.2f}% active parameters converged. "
+                    f"Hard-loss span: {max(hard_loss_history) - min(hard_loss_history):.2e}. Stopping."
+                )
+                break
+
+            # Soft training loss with beta annealing (20.0 -> 2.0)
+            beta = 20.0 + (2.0 - 20.0) * (i / max(total_iters - 1, 1))
+            loss_mse_scaled = torch.nn.functional.mse_loss(X_rot @ W_dequant.T, Y_ref) * inv_init_mse
+            if use_svd:
+                loss_svd_scaled = torch.linalg.norm(U_k.T @ (W_dequant - W_rot) @ Vh_k.T) * inv_init_svd
+            else:
+                loss_svd_scaled = 0.0
+            loss_reg = (1.0 - (2.0 * h_V[active_mask] - 1.0).abs().clamp_min(1e-7).pow(beta)).mean()
+            loss_train = loss_mse_scaled + 0.01 * loss_svd_scaled + 0.1 * loss_reg
+            loss_train.backward()
+
+            if optimizer is not None:
+                optimizer.step()
+            else:
+                with torch.no_grad():
+                    g_v = V.grad
+                    if g_v is not None:
+                        g_rms = g_v.pow(2).mean().sqrt().clamp_min(1e-12)
+                        V.sub_(curr_lr * (g_v / g_rms))
+                    if joint_scales:
+                        for sp in (s_rel_param, s_ch_param):
+                            if sp.grad is not None:
+                                sp_rms = sp.grad.pow(2).mean().sqrt().clamp_min(1e-12)
+                                sp.sub_((curr_lr * 0.1) * (sp.grad / sp_rms))
+
+            if joint_scales:
+                with torch.no_grad():
+                    s_rel_param.clamp_(1e-8, 448.0 if scale_dtype == torch.float8_e4m3fn else 1e30)
+                    s_ch_param.clamp_(min=1e-8)
+
+            curr_lr, worse_loss_counter, plateau_counter, cooldown_counter = self._step_lr_schedule(
+                schedule_name=schedule_name,
+                curr_lr=curr_lr,
+                improved=improved,
+                prev_worse_counter=prev_worse_counter,
+                worse_loss_counter=worse_loss_counter,
+                plateau_counter=plateau_counter,
+                cooldown_counter=cooldown_counter,
+                iteration=i,
+                tensor_shape=(M, N),
+                effective_patience=effective_patience,
+                effective_factor=effective_factor,
+                effective_cooldown=effective_cooldown,
+                prodigy_warmup=prodigy_warmup,
+                optimizer=optimizer,
+            )
+
+            pbar.set_postfix(
+                {
+                    "hard": f"{hard_loss:.3e}",
+                    "best": f"{best_hard_loss:.3e}",
+                    "conv": f"{converged_ratio * 100:.0f}%",
+                    "lr": f"{curr_lr:.2e}",
+                }
+            )
+
+            if not prodigy_warmup and (
+                best_hard_loss <= self.early_stop_loss or curr_lr <= self.early_stop_lr
+                or worse_loss_counter > self.early_stop_stall
+            ):
+                if curr_lr <= self.early_stop_lr:
+                    info("\n      - Learning rate is below early stop threshold. Stopping early.")
+                elif worse_loss_counter > self.early_stop_stall:
+                    info("\n      - Loss has stalled. Stopping early.")
+                elif best_hard_loss <= self.early_stop_loss:
+                    info("\n      - Loss is negligible. Stopping early.")
+                break
+
+        pbar.close()
+
+        # Final post-step check so the last optimizer update is never discarded
+        with torch.no_grad():
+            if joint_scales:
+                sr_fin = s_rel_param.detach().clamp(1e-8, 448.0 if scale_dtype == torch.float8_e4m3fn else 1e30)
+                sr_fin_q = sr_fin.to(scale_dtype).float()
+                cur_lo_fin = (lv_lo * sr_fin_q.unsqueeze(-1)).round().clamp(-127.0, 127.0).view(M, N)
+                cur_hi_fin = (lv_hi * sr_fin_q.unsqueeze(-1)).round().clamp(-127.0, 127.0).view(M, N)
+                cur_sc_fin = s_ch_param.detach().clamp_min(1e-8).view(-1, 1)
+                final_hard = _eval_hard(V.detach(), cur_lo_fin, cur_hi_fin, cur_sc_fin)
+            else:
+                final_hard = _eval_hard(V.detach(), val_lo_flat, val_hi_flat, s_channel_2d)
+            if final_hard < best_hard_loss:
+                best_hard_loss = final_hard
+                best_V = V.detach().clone()
+                if joint_scales:
+                    best_s_rel = sr_fin.to(scale_dtype).contiguous()
+                    best_s_channel = s_ch_param.detach().clamp_min(1e-8).to(SCALE_DTYPE).contiguous()
+
+            final_idx = torch.where(best_V > 0, idx_hi, idx_lo)
+            final_unsigned = (final_idx + code_offset).clamp(code_offset, code_offset + num_levels - 1).view(M,
+                                                                                                             N).to(torch.int32)
+            verbose(
+                f"    - Discretization audit: {best_converged_ratio * 100:.2f}% active parameters converged "
+                f"(hard loss {best_hard_loss:.4f} vs RTN 1.0000)."
+            )
+
+        self._cleanup_tensors(U_k, Vh_k, V, best_V, val_lo_flat, val_hi_flat, val_diff_flat, active_mask, idx_lo, idx_hi)
+        return final_unsigned, best_s_rel, best_s_channel
+
     @staticmethod
     def _is_cuda_device(device: Optional[Union[str, torch.device]]) -> bool:
         """Return True if device resolves to a CUDA device, False on None or invalid spec."""

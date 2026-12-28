@@ -1,6 +1,6 @@
 # convert_to_quant
 
-**Convert safetensors weights to ComfyUI-compatible quantized formats (FP8, INT8 ConvRot, W4A8, W6A8, INT4, NVFP4, MXFP8) with built-in per-model presets and learned rounding optimization.**
+**Convert safetensors weights to ComfyUI-compatible quantized formats (FP8, INT8 ConvRot, W3A8, W4A8, W5A8, W6A8, INT4, NVFP4, MXFP8) with built-in per-model presets and learned rounding optimization.**
 
 [![PyPI version](https://badge.fury.io/py/convert-to-quant.svg)](https://badge.fury.io/py/convert-to-quant)
 [![GitHub release](https://img.shields.io/github/v/release/silveroxides/convert_to_quant)](https://github.com/silveroxides/convert_to_quant/releases)
@@ -71,7 +71,7 @@ ctq -i model.safetensors --layer-config ideogram4_nvfp4_mixed.json --comfy-quant
 | **Krea-2** | `krea2_fp8_scaled`, `krea2_int8_convrot`, `krea2_mxfp8`, `krea2_nvfp4` |
 | **MiniMax-H3** | `minimax_h3_fp8_scaled`, `minimax_h3_w6a8` |
 | **Qwen-Image** | `qwen_image_fp8_mixed`, `qwen_image_int8_convrot`, `qwen_image_nvfp4` |
-| **Qwen VLM / Text** | `qwen25_vl_7b_nvfp4`, `qwen35_int8_convrot`, `qwen35_w4a8`, `qwen38_27b_w4a8`, `qwen3vl_fp8_scaled`, `qwen3vl_nvfp4`, `qwen3vl_w4a8`, `qwen3vl_w6a8` |
+| **Qwen VLM / Text** | `qwen25_vl_7b_nvfp4`, `qwen35_int8_convrot`, `qwen35_w4a8`, `qwen38_27b_w4a8`, `qwen38_27b_wxa8_gptq`, `qwen3vl_fp8_scaled`, `qwen3vl_nvfp4`, `qwen3vl_w4a8`, `qwen3vl_w6a8` |
 | **SenseNova-U1** | `sensenova_u1_int8_convrot` |
 | **Wan / Bernini / SCAIL** | `scail2_int8_convrot`, `scail2_nvfp4_mxfp8_mix`, `wan_bernini_fp8_scaled`, `wan_bernini_int8_convrot`, `wan_bernini_mxfp8`, `wan_dancer_fp8_scaled` |
 | **YuE2** | `yue2_int8_convrot` |
@@ -90,8 +90,10 @@ ctq -i model.safetensors --comfy-quant --save-quant-metadata --low-memory
 # INT8 ConvRot-256 (group 256 default; primary INT8 ConvRot falls back to group 64 when compatible)
 ctq -i model.safetensors --int8 --scaling-mode row --convrot --convrot-group-size 256 --comfy-quant --low-memory
 
-# W4A8 (asym_w4a8_int8) / W6A8 (w6a8_int8) / INT4 (convrot_w4a4)
+# W3A8 (w3a8_int8) / W4A8 (asym_w4a8_int8) / W5A8 (w5a8_int8) / W6A8 (w6a8_int8) / INT4 (convrot_w4a4)
+ctq -i model.safetensors --w3a8 --comfy-quant --low-memory
 ctq -i model.safetensors --w4a8 --comfy-quant --low-memory
+ctq -i model.safetensors --w5a8 --comfy-quant --low-memory
 ctq -i model.safetensors --w6a8 --comfy-quant --low-memory
 ctq -i model.safetensors --int4 --comfy-quant --low-memory
 
@@ -137,7 +139,7 @@ Load the output `.safetensors` file in ComfyUI like any other model.
 | Feature | Requirement |
 |---------|-------------|
 | **Minimum (FP8/INT8)** | Python 3.10+, PyTorch 2.8+, CUDA 12.8+ |
-| **NVFP4 / MXFP8 / W4A8 / W6A8** | Python 3.12+, PyTorch 2.10+, CUDA 13.0+, **[comfy-kitchen](https://github.com/silveroxides/comfy-kitchen)** |
+| **NVFP4 / MXFP8 / W3A8 / W4A8 / W5A8 / W6A8** | Python 3.12+, PyTorch 2.10+, CUDA 13.0+, **[comfy-kitchen](https://github.com/silveroxides/comfy-kitchen)** |
 | **INT8 Kernels** | Triton (Linux native, Windows via `triton-windows`) |
 
 ```bash

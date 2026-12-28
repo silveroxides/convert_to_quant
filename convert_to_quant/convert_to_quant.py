@@ -39,7 +39,9 @@ from .constants import (  # New registry
     TARGET_FP8_DTYPE,
     TARGET_INT4_DTYPE,
     TARGET_INT8_DTYPE,
+    TARGET_W3A8_DTYPE,
     TARGET_W4A8_DTYPE,
+    TARGET_W5A8_DTYPE,
     TARGET_W6A8_DTYPE,
     VALID_QUANT_FORMATS,
     VISUAL_AVOID_KEY_NAMES,
@@ -51,10 +53,10 @@ from .constants import (  # New registry
 )
 
 # Re-export converters
-from .converters import INT4Converter, LearnedRoundingConverter, W4A8Converter, W6A8Converter
+from .converters import INT4Converter, LearnedRoundingConverter, W3A8Converter, W4A8Converter, W5A8Converter, W6A8Converter
 
 # Re-export formats
-from .formats import add_legacy_input_scale, cleanup_fp8_scaled, convert_fp8_scaled_to_comfy_quant, convert_int8_to_comfy_quant, convert_to_fp8_scaled, convert_to_int4, convert_to_w4a8, convert_to_w6a8
+from .formats import add_legacy_input_scale, cleanup_fp8_scaled, convert_fp8_scaled_to_comfy_quant, convert_int8_to_comfy_quant, convert_to_fp8_scaled, convert_to_int4, convert_to_w3a8, convert_to_w4a8, convert_to_w5a8, convert_to_w6a8
 
 # Re-export utils
 from .utils import create_comfy_quant_tensor, dict_to_tensor, edit_comfy_quant, fix_comfy_quant_params_structure, normalize_tensorwise_scales, parse_add_keys_string, should_skip_layer_for_performance, tensor_to_dict
@@ -122,7 +124,9 @@ __all__ = [
     "TARGET_FP8_DTYPE",
     "TARGET_INT8_DTYPE",
     "TARGET_INT4_DTYPE",
+    "TARGET_W3A8_DTYPE",
     "TARGET_W4A8_DTYPE",
+    "TARGET_W5A8_DTYPE",
     "TARGET_W6A8_DTYPE",
     "COMPUTE_DTYPE",
     "SCALE_DTYPE",
@@ -154,12 +158,16 @@ __all__ = [
     # Converters
     "LearnedRoundingConverter",
     "INT4Converter",
+    "W3A8Converter",
     "W4A8Converter",
+    "W5A8Converter",
     "W6A8Converter",
     # Formats
     "convert_to_fp8_scaled",
     "convert_to_int4",
+    "convert_to_w3a8",
     "convert_to_w4a8",
+    "convert_to_w5a8",
     "convert_to_w6a8",
     "convert_fp8_scaled_to_comfy_quant",
     "convert_int8_to_comfy_quant",

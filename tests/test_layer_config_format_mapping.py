@@ -28,6 +28,12 @@ class TestResolveLayerConfigFormat(unittest.TestCase):
     def test_int8_variants_map_to_int8(self):
         self.assertEqual(resolve_layer_config_format("int8_symmetric"), "int8")
 
+    def test_w3a8_and_w5a8_variants_map_correctly(self):
+        self.assertEqual(resolve_layer_config_format("w3a8_int8"), "w3a8")
+        self.assertEqual(resolve_layer_config_format("w3a8"), "w3a8")
+        self.assertEqual(resolve_layer_config_format("w5a8_int8"), "w5a8")
+        self.assertEqual(resolve_layer_config_format("w5a8"), "w5a8")
+
     def test_unknown_format_falls_back_to_fp8(self):
         self.assertEqual(resolve_layer_config_format("bogus"), "fp8")
 
@@ -103,6 +109,60 @@ class TestModelQuantPresetsAndConvrotCap(unittest.TestCase):
         self.assertEqual(get_layer_settings("mtp.layers.0.mlp.down_proj.weight", q38_w4a8)["format"], "int8_tensorwise")
         self.assertTrue(get_layer_settings("model.language_model.layers.0.linear_attn.in_proj_a.weight", q38_w4a8)["skip"])
         self.assertTrue(get_layer_settings("mtp.fc.weight", q38_w4a8)["skip"])
+
+        q38_wxa8 = load_quant_preset("qwen38_27b_wxa8_gptq")
+        # 1. asym_w4a8_int8 (LM linear_attn / self_attn)
+        self.assertEqual(
+            get_layer_settings("model.language_model.layers.0.linear_attn.in_proj_qkv.weight", q38_wxa8)["format"],
+            "asym_w4a8_int8",
+        )
+        self.assertEqual(
+            get_layer_settings("model.language_model.layers.0.self_attn.q_proj.weight", q38_wxa8)["format"],
+            "asym_w4a8_int8",
+        )
+        # 2. w3a8_int8 (LM MLP)
+        w3_cfg = get_layer_settings("model.language_model.layers.0.mlp.down_proj.weight", q38_wxa8)
+        self.assertEqual(w3_cfg["format"], "w3a8_int8")
+        self.assertEqual(w3_cfg["group_size"], 16)
+        self.assertEqual(w3_cfg["convrot_group_size"], 256)
+        # 3. w5a8_int8 (lm_head)
+        w5_cfg = get_layer_settings("lm_head.weight", q38_wxa8)
+        self.assertEqual(w5_cfg["format"], "w5a8_int8")
+        self.assertEqual(w5_cfg["group_size"], 16)
+        self.assertEqual(w5_cfg["convrot_group_size"], 256)
+        # 4. w6a8_int8 (mtp.layers.0)
+        w6_cfg = get_layer_settings("mtp.layers.0.mlp.down_proj.weight", q38_wxa8)
+        self.assertEqual(w6_cfg["format"], "w6a8_int8")
+        self.assertEqual(w6_cfg["group_size"], 32)
+        self.assertEqual(w6_cfg["convrot_group_size"], 256)
+        self.assertEqual(
+            get_layer_settings("mtp.layers.0.self_attn.q_proj.weight", q38_wxa8)["format"],
+            "w6a8_int8",
+        )
+        # 5. int8-64 (visual attn & linear_fc1)
+        vis64_cfg = get_layer_settings("model.visual.blocks.0.attn.qkv.weight", q38_wxa8)
+        self.assertEqual(vis64_cfg["format"], "int8_tensorwise")
+        self.assertEqual(vis64_cfg["convrot_group_size"], 64)
+        self.assertEqual(
+            get_layer_settings("model.visual.blocks.0.mlp.linear_fc1.weight", q38_wxa8)["convrot_group_size"],
+            64,
+        )
+        # 6. int8-16 (visual linear_fc2)
+        vis16_cfg = get_layer_settings("model.visual.blocks.0.mlp.linear_fc2.weight", q38_wxa8)
+        self.assertEqual(vis16_cfg["format"], "int8_tensorwise")
+        self.assertEqual(vis16_cfg["convrot_group_size"], 16)
+        self.assertFalse(vis16_cfg.get("dynamic_convrot", False))
+        # 7. int8-256 (embed_tokens & mtp.fc)
+        emb_cfg = get_layer_settings("model.language_model.embed_tokens.weight", q38_wxa8)
+        self.assertEqual(emb_cfg["format"], "int8_tensorwise")
+        self.assertEqual(emb_cfg["convrot_group_size"], 256)
+        mtp_fc_cfg = get_layer_settings("mtp.fc.weight", q38_wxa8)
+        self.assertEqual(mtp_fc_cfg["format"], "int8_tensorwise")
+        self.assertEqual(mtp_fc_cfg["convrot_group_size"], 256)
+        # 8. skip (BF16)
+        self.assertTrue(get_layer_settings("model.language_model.layers.0.linear_attn.in_proj_a.weight", q38_wxa8)["skip"])
+        self.assertTrue(get_layer_settings("model.visual.merger.linear_fc1.weight", q38_wxa8)["skip"])
+        self.assertTrue(get_layer_settings("model.visual.pos_embed.weight", q38_wxa8)["skip"])
 
         hd_mxfp8 = load_quant_preset("hidream_o1_mxfp8")
         self.assertTrue(get_layer_settings("model.language_model.embed_tokens.weight", hd_mxfp8)["skip"])

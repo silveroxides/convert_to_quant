@@ -274,8 +274,20 @@ _INT8_CONVROT_16 = {
     "convrot": True,
     "convrot_group_size": 16,
 }
+_W3A8_DEFAULT = {
+    "format": "w3a8_int8",
+    "group_size": 16,
+    "convrot": True,
+    "convrot_group_size": 256,
+}
 _W4A8_DEFAULT = {
     "format": "asym_w4a8_int8",
+    "group_size": 16,
+    "convrot": True,
+    "convrot_group_size": 256,
+}
+_W5A8_DEFAULT = {
+    "format": "w5a8_int8",
     "group_size": 16,
     "convrot": True,
     "convrot_group_size": 256,
@@ -652,6 +664,23 @@ MODEL_QUANT_PRESETS: Dict[str, Dict[str, Any]] = {
             r"visual\.blocks\.\d+\.(?:attn\.|mlp\.linear_fc1$)": dict(_INT8_CONVROT_64),
             r"visual\.blocks\.\d+\.mlp\.linear_fc2$": dict(_INT8_CONVROT_16),
             r"(?:^lm_head$|embed_tokens$|mtp\.layers\.)": dict(_INT8_CONVROT_256),
+        },
+    },
+    "qwen38_27b_wxa8_gptq": {
+        "family": "qwen_vlm",
+        "description":
+        "Qwen3.8-27B WxA8 mixed: 208 asym_w4a8_int8 LM attn + 192 w3a8_int8 LM MLP + 1 w5a8_int8 lm_head + 7 w6a8_int8 mtp.layers + 81 int8-64 visual attn/fc1 + 27 int8-16 visual fc2 + 2 int8-256 (embed_tokens/mtp.fc) + 99 BF16 skips",
+        "config": {
+            "_default": dict(_W4A8_DEFAULT),
+            r"(?:linear_attn\.in_proj_[ab]|visual\.merger\.|visual\.pos_embed)": {
+                "skip": True
+            },
+            r"model\.language_model\.layers\.\d+\.mlp\.": dict(_W3A8_DEFAULT),
+            r"^lm_head$": dict(_W5A8_DEFAULT),
+            r"mtp\.layers\.": dict(_W6A8_DEFAULT),
+            r"visual\.blocks\.\d+\.(?:attn\.|mlp\.linear_fc1$)": dict(_INT8_CONVROT_64),
+            r"visual\.blocks\.\d+\.mlp\.linear_fc2$": dict(_INT8_CONVROT_16),
+            r"(?:embed_tokens$|mtp\.fc$)": dict(_INT8_CONVROT_256),
         },
     },
     "qwen3vl_fp8_scaled": {

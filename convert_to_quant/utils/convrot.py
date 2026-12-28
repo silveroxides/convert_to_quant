@@ -13,7 +13,7 @@ from typing import Optional, Tuple
 import torch
 from scipy.linalg import hadamard as scipy_hadamard
 
-from ..constants import W4A8_ALS_ITERS, W4A8_CODEBOOK_SIZE, W4A8_DEFAULT_CODEBOOK, W4A8_DEFAULT_CONVROT_GROUP_SIZE, W4A8_GATE_KURTOSIS, W4A8_KURTOSIS_SAMPLE
+from ..constants import W3A8_ALS_ITERS, W3A8_CODEBOOK_SIZE, W3A8_DEFAULT_CODEBOOK, W3A8_DEFAULT_CONVROT_GROUP_SIZE, W3A8_GATE_KURTOSIS, W3A8_KURTOSIS_SAMPLE, W4A8_ALS_ITERS, W4A8_CODEBOOK_SIZE, W4A8_DEFAULT_CODEBOOK, W4A8_DEFAULT_CONVROT_GROUP_SIZE, W4A8_GATE_KURTOSIS, W4A8_KURTOSIS_SAMPLE, W5A8_LEVELS
 
 # Cache Hadamard matrices by (size, device, dtype) to avoid recomputation
 _HADAMARD_CACHE: dict[tuple[int, str, torch.dtype], torch.Tensor] = {}
@@ -679,4 +679,324 @@ def dequantize_w4a8_rotated(
 ) -> torch.Tensor:
     """Decode packed or unpacked W4A8 weights to float32 in the rotated ConvRot basis."""
     int8_weight = dequantize_w4a8_to_int8_grid(codes, s_rel, codebook, group_size=group_size)
+    return (int8_weight.float() * s_channel.to(device=int8_weight.device, dtype=torch.float32).view(-1, 1)).contiguous()
+
+
+def _pack_bit_plane(unsigned: torch.Tensor, shift: int, width: int) -> torch.Tensor:
+    """Pack a `width`-bit plane starting at bit `shift` from unsigned int32 codes [N, K] into int8."""
+    per_byte = 8 // width
+    mask = (1 << width) - 1
+    plane = (unsigned[:, 0::per_byte] >> shift) & mask
+    for j in range(1, per_byte):
+        plane |= ((unsigned[:, j::per_byte] >> shift) & mask) << (width * j)
+    return plane.to(torch.int8)
+
+
+def _unpack_bit_plane(packed: torch.Tensor, n: int, k: int, width: int) -> torch.Tensor:
+    """Unpack a `width`-bit plane from uint8-promoted int32 bytes into int32 [N, K]."""
+    shifts = torch.arange(0, 8, width, device=packed.device, dtype=torch.int32)
+    return (packed.unsqueeze(-1) >> shifts).bitwise_and_((1 << width) - 1).reshape(n, k)
+
+
+def validate_w5a8_shape(k: int, group_size: int, convrot_groupsize: int) -> None:
+    """Validate K, group_size, and convrot_groupsize for W5A8 storage."""
+    if k <= 0 or k % 64 != 0 or group_size < 16 or group_size % 16 != 0 or k % group_size != 0:
+        raise ValueError(
+            "W5A8 storage requires K divisible by 64 and group_size a multiple of 16 "
+            f"dividing K, got K={k}, group_size={group_size}"
+        )
+    if convrot_groupsize != 256 or k % 256 != 0:
+        raise ValueError(
+            f"W5A8 ConvRot requires convrot_groupsize=256 dividing K={k} "
+            f"(comfy-kitchen fused ConvRot kernel only supports group_size 256), "
+            f"got convrot_groupsize={convrot_groupsize}"
+        )
+
+
+def resolve_w5a8_convrot_group_size(
+    in_features: int,
+    requested_group_size: int = 256,
+    dynamic: bool = False,
+) -> int | None:
+    """Resolve ConvRot group size for W5A8 (delegates to W6A8's 256-only constraint)."""
+    req = 256 if requested_group_size is None else requested_group_size
+    return resolve_w6a8_convrot_group_size(in_features, requested_group_size=req, dynamic=dynamic)
+
+
+def pack_int5_w5a8(unsigned_codes: torch.Tensor) -> torch.Tensor:
+    """Pack unsigned 5-bit codes [N, K] (in [0, 31]) into int8 [N, 5*K//8].
+
+    Matches comfy-kitchen's ``_pack_codes(..., bits=5)`` contract:
+    first K/2 bytes hold low nibbles (even col = low nibble, odd col = high nibble),
+    followed by K/8 bytes holding each code's top bit (col c at byte c//8, bit c%8).
+    """
+    if unsigned_codes.ndim != 2:
+        raise ValueError(f"pack_int5_w5a8 expects a 2D tensor, got shape {tuple(unsigned_codes.shape)}")
+    k = unsigned_codes.shape[1]
+    if k <= 0 or k % 64 != 0:
+        raise ValueError(f"pack_int5_w5a8 requires positive K divisible by 64, got {k}")
+    u = unsigned_codes.to(torch.int32)
+    low = ((u[:, 0::2] & 0xF) | ((u[:, 1::2] & 0xF) << 4)).to(torch.int8)
+    hi = _pack_bit_plane(u, 4, 1)
+    return torch.cat([low, hi], dim=1).contiguous()
+
+
+def unpack_int5_w5a8(qdata_packed: torch.Tensor, k: int) -> torch.Tensor:
+    """Inverse of pack_int5_w5a8: int8 [N, 5*K//8] -> int32 [N, K] unsigned codes."""
+    if qdata_packed.ndim != 2 or qdata_packed.dtype != torch.int8:
+        raise ValueError(f"unpack_int5_w5a8 expects a 2D int8 tensor, got {qdata_packed.dtype} {tuple(qdata_packed.shape)}")
+    n, cols = qdata_packed.shape
+    if k <= 0 or k % 64 != 0 or cols != (k * 5) // 8:
+        raise ValueError(f"unpack_int5_w5a8 expected cols={(k * 5) // 8} for K={k}, got cols={cols}")
+    packed = qdata_packed.view(torch.uint8).to(torch.int32)
+    return _unpack_bit_plane(packed[:, :k // 2], n, k, 4) | (_unpack_bit_plane(packed[:, k // 2:], n, k, 1) << 4)
+
+
+def quantize_w5a8_grouped(
+    W_rot: torch.Tensor,
+    group_size: int = 16,
+    scale_dtype: torch.dtype = torch.float8_e4m3fn,
+    scale_search: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize an already ConvRot-rotated weight [N, K] into W5A8 codes and dual scales.
+
+    Returns:
+        Tuple of (unsigned_codes [N, K] in [1, 31], s_rel [N, K//G], s_channel [N] float32).
+    """
+    if scale_dtype not in (torch.float32, torch.float8_e4m3fn):
+        raise ValueError(f"scale_dtype must be float32 or float8_e4m3fn, got {scale_dtype}")
+    n, k = W_rot.shape
+    if k <= 0 or k % 64 != 0 or group_size < 16 or group_size % 16 != 0 or k % group_size != 0:
+        raise ValueError(f"W5A8 requires K%64==0 and group_size%16==0 dividing K, got K={k}, group_size={group_size}")
+
+    groups = k // group_size
+    grouped_weight = W_rot.float().view(n, groups, group_size)
+    level_table = torch.arange(-W5A8_LEVELS, W5A8_LEVELS + 1, device=W_rot.device, dtype=torch.float32)
+
+    amax = grouped_weight.abs().amax(dim=-1, keepdim=True)
+    group_scale = (amax / float(W5A8_LEVELS)).clamp(min=1e-8)
+
+    def _assign(normalized: torch.Tensor) -> torch.Tensor:
+        return (normalized.round_().clamp_(-W5A8_LEVELS, W5A8_LEVELS) + W5A8_LEVELS).to(torch.int32)
+
+    quantized = _assign(grouped_weight / group_scale)
+    for _ in range(_W6A8_ALS_ITERS):
+        quantized_levels = level_table[quantized]
+        group_scale = (
+            (grouped_weight * quantized_levels).sum(-1, keepdim=True) /
+            (quantized_levels * quantized_levels).sum(-1, keepdim=True).clamp(min=1e-8)
+        ).clamp(min=1e-8)
+        quantized = _assign(grouped_weight / group_scale)
+
+    shifted_weight = level_table[quantized] * group_scale
+    s_channel = (shifted_weight.abs().amax(dim=(1, 2)) / 127.0).clamp(min=1e-8)
+    s_rel = (group_scale.squeeze(-1) / s_channel.unsqueeze(1)).float().contiguous()
+    if scale_dtype != torch.float32:
+        s_rel = s_rel.to(scale_dtype).contiguous()
+
+    if scale_search:
+        s_rel, unsigned = _w6a8_search_group_scale(grouped_weight, s_rel, s_channel, level_table)
+    else:
+        levels = _w6a8_grid_levels(level_table, s_rel)
+        unsigned = _w6a8_assign_grid(grouped_weight, levels, s_channel)
+
+    unsigned = unsigned.clone()
+    unsigned.add_(1)  # level index 0..30 -> stored code q+16 in 1..31
+    return unsigned.view(n, k), s_rel, s_channel.float().contiguous()
+
+
+def dequantize_w5a8_to_int8_grid(
+    codes: torch.Tensor,
+    s_rel: torch.Tensor,
+    group_size: int = 16,
+) -> torch.Tensor:
+    """Decode packed or unpacked W5A8 codes to the grouped INT8 grid consumed by the GEMM."""
+    n = codes.shape[0]
+    groups = s_rel.shape[1]
+    k = groups * group_size
+    if codes.dtype == torch.int8 and codes.shape[1] == (k * 5) // 8:
+        unsigned = unpack_int5_w5a8(codes, k)
+    else:
+        unsigned = codes
+    values = (unsigned.float() - 16.0).view(n, groups, group_size) * s_rel.to(device=codes.device,
+                                                                              dtype=torch.float32).unsqueeze(-1)
+    return values.view(n, k).round().clamp_(-127, 127).to(torch.int8)
+
+
+def dequantize_w5a8_rotated(
+    codes: torch.Tensor,
+    s_rel: torch.Tensor,
+    s_channel: torch.Tensor,
+    group_size: int = 16,
+) -> torch.Tensor:
+    """Decode packed or unpacked W5A8 weights to float32 in the rotated ConvRot basis."""
+    int8_weight = dequantize_w5a8_to_int8_grid(codes, s_rel, group_size=group_size)
+    return (int8_weight.float() * s_channel.to(device=int8_weight.device, dtype=torch.float32).view(-1, 1)).contiguous()
+
+
+def validate_w3a8_shape(k: int, group_size: int, convrot_groupsize: int) -> None:
+    """Validate K, group_size, and convrot_groupsize for W3A8 storage."""
+    if k <= 0 or k % 64 != 0 or group_size < 16 or group_size % 16 != 0 or k % group_size != 0:
+        raise ValueError(
+            "W3A8 storage requires K divisible by 64 and group_size a multiple of 16 "
+            f"dividing K, got K={k}, group_size={group_size}"
+        )
+    if convrot_groupsize != 256 or k % 256 != 0:
+        raise ValueError(
+            f"W3A8 ConvRot requires convrot_groupsize=256 dividing K={k} "
+            f"(comfy-kitchen fused ConvRot kernel only supports group_size 256), "
+            f"got convrot_groupsize={convrot_groupsize}"
+        )
+
+
+def resolve_w3a8_convrot_group_size(
+    in_features: int,
+    requested_group_size: int = W3A8_DEFAULT_CONVROT_GROUP_SIZE,
+    dynamic: bool = False,
+) -> int | None:
+    """Resolve ConvRot group size for W3A8 (delegates to W6A8's 256-only constraint)."""
+    req = W3A8_DEFAULT_CONVROT_GROUP_SIZE if requested_group_size is None else requested_group_size
+    return resolve_w6a8_convrot_group_size(in_features, requested_group_size=req, dynamic=dynamic)
+
+
+def default_w3a8_codebook(device: Optional[torch.device] = None) -> torch.Tensor:
+    """Return the default 8-entry W3A8 float32 codebook."""
+    return torch.tensor(W3A8_DEFAULT_CODEBOOK, dtype=torch.float32, device=device)
+
+
+def select_w3a8_codebook(normalized: torch.Tensor, levels: int = W3A8_CODEBOOK_SIZE) -> torch.Tensor:
+    """Select default or Lloyd-Max W3A8 codebook via excess kurtosis gate."""
+    flat = normalized.detach().float().reshape(-1)
+    if flat.numel() == 0:
+        if levels == W3A8_CODEBOOK_SIZE:
+            return default_w3a8_codebook(device=normalized.device)
+        return torch.linspace(-1.0, 1.0, levels, device=normalized.device, dtype=torch.float32)
+    if flat.numel() > W3A8_KURTOSIS_SAMPLE:
+        gen = torch.Generator(device="cpu")
+        gen.manual_seed(0)
+        idx = torch.randint(0, flat.numel(), (W3A8_KURTOSIS_SAMPLE, ), generator=gen).to(device=flat.device)
+        sample = flat[idx]
+    else:
+        sample = flat
+    centered = sample - sample.mean()
+    var = centered.pow(2).mean()
+    if var.sqrt().item() < 1e-6:
+        if levels == W3A8_CODEBOOK_SIZE:
+            return default_w3a8_codebook(device=normalized.device)
+        return torch.linspace(-1.0, 1.0, levels, device=normalized.device, dtype=torch.float32)
+    excess_kurtosis = (centered.pow(4).mean() / (var * var) - 3.0).item()
+    if levels == W3A8_CODEBOOK_SIZE and excess_kurtosis <= W3A8_GATE_KURTOSIS:
+        return default_w3a8_codebook(device=normalized.device)
+    return _fit_w4a8_codebook(normalized, levels=levels)
+
+
+def pack_int3_w3a8(unsigned_codes: torch.Tensor) -> torch.Tensor:
+    """Pack unsigned 3-bit codebook indices [N, K] (in [0, 7]) into int8 [N, 3*K//8].
+
+    Matches comfy-kitchen's ``_pack_codes(..., bits=3)`` contract:
+    first K/4 bytes hold low 2 bits (4 cols per byte), followed by K/8 bytes
+    holding each code's top bit (8 cols per byte).
+    """
+    if unsigned_codes.ndim != 2:
+        raise ValueError(f"pack_int3_w3a8 expects a 2D tensor, got shape {tuple(unsigned_codes.shape)}")
+    k = unsigned_codes.shape[1]
+    if k <= 0 or k % 64 != 0:
+        raise ValueError(f"pack_int3_w3a8 requires positive K divisible by 64, got {k}")
+    u = unsigned_codes.to(torch.int32)
+    return torch.cat([_pack_bit_plane(u, 0, 2), _pack_bit_plane(u, 2, 1)], dim=1).contiguous()
+
+
+def unpack_int3_w3a8(qdata_packed: torch.Tensor, k: int) -> torch.Tensor:
+    """Inverse of pack_int3_w3a8: int8 [N, 3*K//8] -> int32 [N, K] unsigned indices in [0, 7]."""
+    if qdata_packed.ndim != 2 or qdata_packed.dtype != torch.int8:
+        raise ValueError(f"unpack_int3_w3a8 expects a 2D int8 tensor, got {qdata_packed.dtype} {tuple(qdata_packed.shape)}")
+    n, cols = qdata_packed.shape
+    if k <= 0 or k % 64 != 0 or cols != (k * 3) // 8:
+        raise ValueError(f"unpack_int3_w3a8 expected cols={(k * 3) // 8} for K={k}, got cols={cols}")
+    packed = qdata_packed.view(torch.uint8).to(torch.int32)
+    return _unpack_bit_plane(packed[:, :k // 4], n, k, 2) | (_unpack_bit_plane(packed[:, k // 4:], n, k, 1) << 2)
+
+
+def quantize_w3a8_grouped(
+    W_rot: torch.Tensor,
+    group_size: int = 16,
+    scale_dtype: torch.dtype = torch.float8_e4m3fn,
+    scale_search: bool = False,
+    codebook_override: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize an already ConvRot-rotated weight [N, K] into W3A8 codebook indices and dual scales.
+
+    Returns:
+        Tuple of (unsigned_codes [N, K] in [0, 7], s_rel [N, K//G], s_channel [N] float32, codebook [8] float32).
+    """
+    if scale_dtype not in (torch.float32, torch.float8_e4m3fn):
+        raise ValueError(f"scale_dtype must be float32 or float8_e4m3fn, got {scale_dtype}")
+    n, k = W_rot.shape
+    if k <= 0 or k % 64 != 0 or group_size < 16 or group_size % 16 != 0 or k % group_size != 0:
+        raise ValueError(f"W3A8 requires K%64==0 and group_size%16==0 dividing K, got K={k}, group_size={group_size}")
+
+    groups = k // group_size
+    grouped_weight = W_rot.float().view(n, groups, group_size)
+    amax = grouped_weight.abs().amax(dim=-1, keepdim=True)
+    group_scale = amax.clamp(min=1e-8)
+
+    if codebook_override is not None:
+        codebook = codebook_override.to(device=W_rot.device, dtype=torch.float32).reshape(-1)
+        if codebook.numel() != W3A8_CODEBOOK_SIZE:
+            raise ValueError(f"W3A8 codebook must have {W3A8_CODEBOOK_SIZE} entries, got {codebook.numel()}")
+        codebook = codebook.sort().values.contiguous()
+    else:
+        codebook = select_w3a8_codebook(grouped_weight / group_scale, levels=W3A8_CODEBOOK_SIZE)
+
+    quantized = _w4a8_assign_codes(grouped_weight / group_scale, codebook)
+    for _ in range(W3A8_ALS_ITERS):
+        q_vals = codebook[quantized]
+        group_scale = (
+            (grouped_weight * q_vals).sum(-1, keepdim=True) / (q_vals * q_vals).sum(-1, keepdim=True).clamp(min=1e-8)
+        ).clamp(min=1e-8)
+        quantized = _w4a8_assign_codes(grouped_weight / group_scale, codebook)
+
+    shifted_weight = codebook[quantized] * group_scale
+    s_channel = (shifted_weight.abs().amax(dim=(1, 2)) / 127.0).clamp(min=1e-8)
+    s_rel = (group_scale.squeeze(-1) / s_channel.unsqueeze(1)).float().contiguous()
+    if scale_dtype != torch.float32:
+        s_rel = s_rel.to(scale_dtype).contiguous()
+
+    if scale_search:
+        s_rel, unsigned = _w6a8_search_group_scale(grouped_weight, s_rel, s_channel, codebook)
+    else:
+        levels = _w6a8_grid_levels(codebook, s_rel)
+        unsigned = _w6a8_assign_grid(grouped_weight, levels, s_channel)
+
+    return unsigned.view(n, k), s_rel, s_channel.float().contiguous(), codebook.float().contiguous()
+
+
+def dequantize_w3a8_to_int8_grid(
+    codes: torch.Tensor,
+    s_rel: torch.Tensor,
+    codebook: torch.Tensor,
+    group_size: int = 16,
+) -> torch.Tensor:
+    """Decode packed or unpacked W3A8 codes to the grouped INT8 grid consumed by the GEMM."""
+    n = codes.shape[0]
+    groups = s_rel.shape[1]
+    k = groups * group_size
+    if codes.dtype == torch.int8 and codes.shape[1] == (k * 3) // 8:
+        idx = unpack_int3_w3a8(codes, k).long()
+    else:
+        idx = codes.long()
+    cb = codebook.to(device=codes.device, dtype=torch.float32)
+    values = cb[idx].view(n, groups, group_size) * s_rel.to(device=codes.device, dtype=torch.float32).unsqueeze(-1)
+    return values.view(n, k).round().clamp_(-127, 127).to(torch.int8)
+
+
+def dequantize_w3a8_rotated(
+    codes: torch.Tensor,
+    s_rel: torch.Tensor,
+    s_channel: torch.Tensor,
+    codebook: torch.Tensor,
+    group_size: int = 16,
+) -> torch.Tensor:
+    """Decode packed or unpacked W3A8 weights to float32 in the rotated ConvRot basis."""
+    int8_weight = dequantize_w3a8_to_int8_grid(codes, s_rel, codebook, group_size=group_size)
     return (int8_weight.float() * s_channel.to(device=int8_weight.device, dtype=torch.float32).view(-1, 1)).contiguous()
