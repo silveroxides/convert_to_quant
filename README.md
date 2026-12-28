@@ -55,6 +55,9 @@ ctq --export-quant-preset ideogram4_nvfp4_mixed ideogram4_nvfp4_mixed.json
 ctq -i model.safetensors --layer-config ideogram4_nvfp4_mixed.json --comfy-quant --low-memory
 ```
 
+> [!NOTE]
+> **Customizing presets & mixing learned rounding per format:** Run `ctq --export-quant-preset <preset> <out.json>` (no `-i` required) to inspect a preset's exact regex rules and per-format settings, then pass the edited file via `--layer-config <out.json> --comfy-quant`. To run learned rounding on only specific formats or layer groups, add `"simple": true` to every other rule (including `"_default"` if desired) and **omit** the global `--simple` flag (global `--simple` overrides all rules to simple quantization, and `--layer-config` takes precedence over `--custom-layers`).
+
 ---
 
 ## Supported Models & Built-in Presets (Updated: 2026-12-27)
