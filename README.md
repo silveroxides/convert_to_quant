@@ -38,8 +38,9 @@ CLI aliases installed: `ctq` (used below), `convert-to-quant`, and `convert_to_q
 Built-in `--quant-preset` configs act as full per-layer `--layer-config` JSON schemas (mixed formats, per-layer `full_precision_matrix_mult`, explicit `convrot_group_size`, and exact skip layers). They auto-enable `--comfy-quant`, auto-name `<stem>_<preset>.safetensors` when `-o` is omitted, and do not affect existing boolean filter flags (`ctq -hf`).
 
 ```bash
-# List all built-in presets
+# List all built-in presets (or view preset/layer-config flags with ctq --help-presets / ctq -hp)
 ctq --list-quant-presets
+ctq --help-presets
 
 # Quantize with a built-in preset (learned rounding, low-memory streaming)
 ctq -i model.safetensors --quant-preset qwen38_27b_w4a8 --low-memory
@@ -50,28 +51,30 @@ ctq -i model.safetensors -o model_w4a8.safetensors --quant-preset qwen38_27b_w4a
 # Include _quantization_metadata header alongside *.comfy_quant tensors
 ctq -i model.safetensors --quant-preset boogu_fp8_scaled --low-memory --save-quant-metadata
 
-# Export a preset to JSON to inspect or customize, then run with --layer-config
+# Export a static model preset to JSON to inspect or customize, then run with --layer-config
 ctq --export-quant-preset ideogram4_nvfp4_mixed ideogram4_nvfp4_mixed.json
 ctq -i model.safetensors --layer-config ideogram4_nvfp4_mixed.json --comfy-quant --low-memory
 
-# Architecture-aware auto presets (inspects tensor names & shapes from the model file)
+# Architecture-aware auto presets: auto_int8, auto_w4a8, auto_wxa8, auto_w6a8
+# (inspects tensor names & shapes from the model header)
 ctq -i model.safetensors --quant-preset auto_w4a8 --low-memory
 ctq --export-quant-preset auto_wxa8 model.safetensors model_wxa8.json
 ```
 
 > [!NOTE]
-> **Customizing presets & mixing learned rounding per format:** Run `ctq --export-quant-preset <preset> <out.json>` (no `-i` required) to inspect a preset's exact regex rules and per-format settings, then pass the edited file via `--layer-config <out.json> --comfy-quant`. To run learned rounding on only specific formats or layer groups, add `"simple": true` to every other rule (including `"_default"` if desired) and **omit** the global `--simple` flag (global `--simple` overrides all rules to simple quantization, and `--layer-config` takes precedence over `--custom-layers`).
+> **Customizing presets & mixing learned rounding per format:** Export static model presets with `ctq --export-quant-preset <preset> [out.json]` (no model file required) or header-driven `auto_*` presets (`auto_int8`, `auto_w4a8`, `auto_wxa8`, `auto_w6a8`) with `ctq --export-quant-preset <auto_preset> <model.safetensors> [out.json]`. Pass the edited file via `--layer-config <out.json> --comfy-quant` (see `ctq --help-presets` / `ctq -hp`). To run learned rounding on only specific formats or layer groups, add `"simple": true` to every other rule (including `"_default"` if desired) and **omit** the global `--simple` flag (global `--simple` overrides all rules to simple quantization, and `--layer-config` takes precedence over `--custom-layers`).
 
 ---
 
-## Supported Models & Built-in Presets (Updated: 2026-12-27)
+## Supported Models & Built-in Presets (Updated: 2027-01-01)
 
 | Model Family | Built-in `--quant-preset` Names |
 |--------------|----------------------------------|
+| **Any ComfyUI Model (`auto_*`)** | `auto_int8`, `auto_w4a8`, `auto_wxa8`, `auto_w6a8` |
 | **ACE-Music-V1-Flash** | `ace_music_flash_int8_convrot` |
 | **Boogu-Image** | `boogu_fp8_scaled`, `boogu_int8_convrot`, `boogu_nvfp4` |
 | **Chroma1-HD** | `chroma1_hd_fp8` |
-| **Gemma-4** | `gemma4_int8_convrot` |
+| **Gemma-4** | `gemma4_int8_convrot`, `gemma4_w4a8`, `gemma4_wxa8`, `gemma4_w6a8` |
 | **HiDream-O1-Image** | `hidream_o1_fp8_scaled`, `hidream_o1_mxfp8` |
 | **Ideogram-4** | `ideogram4_fp8_scaled`, `ideogram4_int8_convrot`, `ideogram4_nvfp4_mixed` |
 | **JoyAI-Image-Edit** | `joyai_int8_convrot` |
@@ -114,7 +117,7 @@ ctq -i model.safetensors --nvfp4 --custom-layers "adaln_modulation|final_layer" 
 ctq -i model.safetensors --dry-run create-template
 ```
 
-**CLI Help Views:** `ctq --help` (core), `ctq -hf` (model filters), `ctq -hp` (model & auto presets, layer-config), `ctq -ha` (LR tuning, chunking/OOM), `ctq -he` (formats/ConvRot), `ctq -hl` (learned rounding), `ctq -hm` (utility modes), `ctq -hlr` (LoRA extraction).
+**CLI Help Views:** `ctq --help` (core), `ctq -hf` (model filters), `ctq -hp` / `ctq --help-presets` (model & auto presets, layer-config), `ctq -ha` (LR tuning, chunking/OOM), `ctq -he` (formats/ConvRot), `ctq -hl` (learned rounding), `ctq -hm` (utility modes), `ctq -hlr` (LoRA extraction).
 
 ---
 

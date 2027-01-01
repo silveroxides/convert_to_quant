@@ -7,9 +7,12 @@ silently becoming "fp8" because the fmt -> layer_format narrowing switch
 had no branch for those formats. See BUG_layer_config_nvfp4.md.
 """
 
+import json
+import os
+import tempfile
 import unittest
 
-from convert_to_quant.config.layer_config import MODEL_QUANT_PRESETS, build_auto_preset_config, get_layer_settings, load_quant_preset, validate_and_compile_layer_config
+from convert_to_quant.config.layer_config import AUTO_QUANT_PRESETS, MODEL_QUANT_PRESETS, build_auto_preset_config, export_quant_preset, get_layer_settings, load_quant_preset, read_safetensors_weight_shapes, validate_and_compile_layer_config
 from convert_to_quant.formats.fp8_conversion import resolve_layer_config_format
 from convert_to_quant.utils.convrot import find_max_compatible_group_size
 
@@ -41,7 +44,8 @@ class TestResolveLayerConfigFormat(unittest.TestCase):
 class TestModelQuantPresetsAndConvrotCap(unittest.TestCase):
 
     def test_all_presets_compile_cleanly(self):
-        self.assertGreaterEqual(len(MODEL_QUANT_PRESETS), 25)
+        self.assertGreaterEqual(len(MODEL_QUANT_PRESETS), 43)
+        self.assertEqual(set(AUTO_QUANT_PRESETS.keys()), {"auto_int8", "auto_w4a8", "auto_wxa8", "auto_w6a8"})
         for name in MODEL_QUANT_PRESETS:
             compiled = load_quant_preset(name)
             self.assertIn("_compiled_patterns", compiled)
@@ -207,10 +211,12 @@ class TestModelQuantPresetsAndConvrotCap(unittest.TestCase):
         from convert_to_quant.config.layer_config import format_quant_presets_table
         table = format_quant_presets_table()
         self.assertIn("[auto]", table)
+        self.assertIn("auto_int8", table)
         self.assertIn("auto_w4a8", table)
         self.assertIn("auto_wxa8", table)
+        self.assertIn("auto_w6a8", table)
 
-    def test_quant_strategy_compiler_comfyui_models_and_geometry_fallbacks(self):
+    def test_auto_preset_compiler_comfyui_models_and_geometry_fallbacks(self):
         gemma4_12b_shapes = {
             "vision_model.patch_dense.weight": (1152, 768),
             "vision_model.patch_embedder.input_proj.weight": (1152, 768),
@@ -222,9 +228,11 @@ class TestModelQuantPresetsAndConvrotCap(unittest.TestCase):
             "model.layers.0.mlp.down_proj.weight": (3840, 15360),
         }
 
-        for preset_name, expected_down_fmt in (
-            ("auto_w4a8", "asym_w4a8_int8"),
-            ("auto_wxa8", "w3a8_int8"),
+        for preset_name, expected_q_fmt, expected_down_fmt in (
+            ("auto_int8", "int8_tensorwise", "int8_tensorwise"),
+            ("auto_w4a8", "asym_w4a8_int8", "asym_w4a8_int8"),
+            ("auto_wxa8", "asym_w4a8_int8", "w3a8_int8"),
+            ("auto_w6a8", "w6a8_int8", "w6a8_int8"),
         ):
             raw_cfg = build_auto_preset_config(gemma4_12b_shapes, preset_name)
             self.assertEqual(raw_cfg["_auto_preset_summary"]["preset"], preset_name)
@@ -244,7 +252,7 @@ class TestModelQuantPresetsAndConvrotCap(unittest.TestCase):
             self.assertEqual(emb_cfg["convrot_group_size"], 256)
 
             q_cfg = get_layer_settings("model.layers.0.self_attn.q_proj.weight", compiled)
-            self.assertEqual(q_cfg["format"], "asym_w4a8_int8")
+            self.assertEqual(q_cfg["format"], expected_q_fmt)
 
             down_cfg = get_layer_settings("model.layers.0.mlp.down_proj.weight", compiled)
             self.assertEqual(down_cfg["format"], expected_down_fmt)
@@ -370,6 +378,71 @@ class TestModelQuantPresetsAndConvrotCap(unittest.TestCase):
                 get_layer_settings(f"model.layers.{i}.mlp.down_proj.weight", llm16_cfg)["format"],
                 "w3a8_int8",
             )
+
+    def test_auto_preset_edge_cases_empty_all_skipped_and_shallow_refiners(self):
+        empty_raw = build_auto_preset_config({}, "auto_w4a8")
+        self.assertEqual(empty_raw["_default"], {"skip": True})
+        self.assertTrue(validate_and_compile_layer_config(empty_raw)["_default"]["skip"])
+
+        only_1d_raw = build_auto_preset_config({"model.norm.weight": (2048, ), "model.bias": (2048, )}, "auto_wxa8")
+        self.assertEqual(only_1d_raw["_default"], {"skip": True})
+        self.assertTrue(validate_and_compile_layer_config(only_1d_raw)["_default"]["skip"])
+
+        all_skipped_raw = build_auto_preset_config(
+            {
+                "vision_model.patch_dense.weight": (1152, 768),
+                "blocks.0.adaLN_modulation.weight": (1024, 1024),
+                "model.layers.0.tiny_gate.weight": (8, 8),
+            },
+            "auto_w4a8",
+        )
+        self.assertEqual(all_skipped_raw["_default"], {"skip": True})
+        all_skipped_cfg = validate_and_compile_layer_config(all_skipped_raw)
+        self.assertTrue(get_layer_settings("vision_model.patch_dense.weight", all_skipped_cfg)["skip"])
+        self.assertTrue(get_layer_settings("blocks.0.adaLN_modulation.weight", all_skipped_cfg)["skip"])
+
+        dit_refiner_shapes = {f"blocks.{i}.attn.weight": (2048, 2048) for i in range(20)}
+        dit_refiner_shapes["token_refiner.blocks.0.attn.weight"] = (1024, 1024)
+        dit_refiner_shapes["token_refiner.blocks.1.attn.weight"] = (1024, 1024)
+        dit_refiner_shapes["token_refiner.blocks.0.adaLN_modulation.weight"] = (1024, 1024)
+        dit_refiner_cfg = validate_and_compile_layer_config(build_auto_preset_config(dit_refiner_shapes, "auto_w4a8"))
+        self.assertEqual(
+            get_layer_settings("token_refiner.blocks.0.attn.weight", dit_refiner_cfg)["format"],
+            "int8_tensorwise",
+        )
+        self.assertTrue(get_layer_settings("token_refiner.blocks.0.adaLN_modulation.weight", dit_refiner_cfg)["skip"])
+        self.assertEqual(
+            get_layer_settings("blocks.10.attn.weight", dit_refiner_cfg)["format"],
+            "asym_w4a8_int8",
+        )
+
+    def test_export_quant_preset_checkpoint_overwrite_guard_and_corrupt_header(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            fake_ckpt = os.path.join(tmp_dir, "model.safetensors")
+            sentinel_bytes = b"sentinel-checkpoint-bytes"
+            with open(fake_ckpt, "wb") as f:
+                f.write(sentinel_bytes)
+
+            with self.assertRaisesRegex(ValueError, "Refusing to overwrite checkpoint"):
+                export_quant_preset("gemma4_wxa8", fake_ckpt)
+
+            with open(fake_ckpt, "rb") as f:
+                self.assertEqual(f.read(), sentinel_bytes)
+
+            nested_json = os.path.join(tmp_dir, "nested", "subdir", "gemma4_wxa8.json")
+            export_quant_preset("gemma4_wxa8", nested_json)
+            self.assertTrue(os.path.isfile(nested_json))
+            with open(nested_json, "r", encoding="utf-8") as f:
+                parsed = json.load(f)
+            self.assertIn("_default", parsed)
+
+            corrupt_file = os.path.join(tmp_dir, "corrupt.safetensors")
+            with open(corrupt_file, "wb") as f:
+                f.write(b"not-a-valid-safetensors-header")
+            with self.assertRaises(ValueError):
+                read_safetensors_weight_shapes(corrupt_file)
+            with self.assertRaises(ValueError):
+                read_safetensors_weight_shapes(tmp_dir)
 
     def test_find_max_compatible_group_size_with_max_cap(self):
         self.assertEqual(find_max_compatible_group_size(4096, min_group_size=16, max_group_size=256), 256)

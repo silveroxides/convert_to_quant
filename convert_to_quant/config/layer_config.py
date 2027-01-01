@@ -5,11 +5,12 @@ Provides regex-based layer pattern matching for per-layer quantization settings.
 """
 
 import json
+import math
 import os
 import re
+import struct
 from typing import Any, Dict, List, Optional, Tuple
 
-from safetensors import safe_open
 from tqdm import tqdm
 
 from ..constants import VALID_QUANT_FORMATS
@@ -195,14 +196,13 @@ def generate_config_template(input_file: str, output_path: str, block_size: int 
     print(f"Generating layer config template from: {input_file}")
     print("-" * 60)
 
-    # Load tensor metadata (not full tensors)
+    # Load tensor shapes directly from safetensors JSON header (zero safe_open / mmap)
     try:
-        with safe_open(input_file, framework="pt", device="cpu") as f:
-            all_keys = f.keys()
-            weight_keys = [k for k in all_keys if k.endswith(".weight")]
+        weight_shapes = read_safetensors_weight_shapes(input_file)
     except Exception as e:
         raise RuntimeError(f"Error reading model file: {e}")
 
+    weight_keys = list(weight_shapes.keys())
     print(f"Found {len(weight_keys)} weight tensors")
 
     config = {"_default": {"format": ""}, "_exclusions": []}
@@ -211,28 +211,27 @@ def generate_config_template(input_file: str, output_path: str, block_size: int 
     skipped_count = 0
     skipped_reasons = {}
 
-    with safe_open(input_file, framework="pt", device="cpu") as f:
-        for key in tqdm(weight_keys, desc="Analyzing layers"):
-            tensor = f.get_tensor(key)
-            base_name = key[:-7]  # Remove .weight suffix
+    for key in tqdm(weight_keys, desc="Analyzing layers"):
+        shape = weight_shapes[key]
+        base_name = key[:-7]  # Remove .weight suffix
 
-            # Check viability
-            skip_reason = None
-            if tensor.numel() == 0:
-                skip_reason = "empty tensor"
-            elif tensor.ndim != 2:
-                skip_reason = f"non-2D ({tensor.ndim}D)"
-            elif tensor.shape[0] < 16 or tensor.shape[1] < 16:
-                skip_reason = f"too small ({tensor.shape})"
+        # Check viability
+        skip_reason = None
+        if math.prod(shape) == 0:
+            skip_reason = "empty tensor"
+        elif len(shape) != 2:
+            skip_reason = f"non-2D ({len(shape)}D)"
+        elif shape[0] < 16 or shape[1] < 16:
+            skip_reason = f"too small ({shape})"
 
-            if skip_reason:
-                skipped_count += 1
-                skipped_reasons.setdefault(skip_reason, []).append(base_name)
-                continue
+        if skip_reason:
+            skipped_count += 1
+            skipped_reasons.setdefault(skip_reason, []).append(base_name)
+            continue
 
-            # Add to template with shape info as comment
-            config[base_name] = {"format": "", "_shape": list(tensor.shape)}
-            viable_count += 1
+        # Add to template with shape info as comment
+        config[base_name] = {"format": "", "_shape": list(shape)}
+        viable_count += 1
 
     # Write template
     with open(output_path, "w") as f:
@@ -925,24 +924,36 @@ def load_quant_preset(preset_name: str, input_file: Optional[str] = None) -> Dic
     raise ValueError(f"Unknown --quant-preset '{preset_name}'. Available presets: {available}")
 
 
+_CHECKPOINT_EXTENSIONS: Tuple[str, ...] = (".safetensors", ".pt", ".pth", ".bin", ".ckpt", ".gguf")
+
+
 def export_quant_preset(preset_name: str, output_path: str, input_file: Optional[str] = None) -> str:
     """Write a built-in static or header-driven auto quantization preset to an editable JSON file."""
     key = preset_name.strip().lower()
+    if key not in MODEL_QUANT_PRESETS and key not in AUTO_QUANT_PRESETS:
+        available = ", ".join(get_all_quant_preset_names())
+        raise ValueError(f"Unknown --export-quant-preset '{preset_name}'. Available presets: {available}")
+    if output_path.lower().endswith(_CHECKPOINT_EXTENSIONS
+                                    ) or (input_file and os.path.abspath(output_path) == os.path.abspath(input_file)):
+        raise ValueError(
+            f"Refusing to overwrite checkpoint path '{output_path}' with JSON. "
+            "For model presets use: --export-quant-preset <PRESET> [OUTPUT_JSON]; "
+            "for auto_* presets use: --export-quant-preset <AUTO_PRESET> <INPUT_SAFETENSORS> [OUTPUT_JSON]."
+        )
     if key in MODEL_QUANT_PRESETS:
-        with open(output_path, "w", encoding="utf-8") as fh:
-            json.dump(MODEL_QUANT_PRESETS[key]["config"], fh, indent=2)
-        return output_path
-    if key in AUTO_QUANT_PRESETS:
+        cfg_to_write = MODEL_QUANT_PRESETS[key]["config"]
+    else:
         if not input_file:
             raise ValueError(f"Auto preset '{key}' requires an input safetensors file to inspect header shapes.")
         weight_shapes = read_safetensors_weight_shapes(input_file)
-        raw_cfg = build_auto_preset_config(weight_shapes, key)
-        validate_and_compile_layer_config(raw_cfg, source=f"auto quant preset '{key}'")
-        with open(output_path, "w", encoding="utf-8") as fh:
-            json.dump(raw_cfg, fh, indent=2)
-        return output_path
-    available = ", ".join(get_all_quant_preset_names())
-    raise ValueError(f"Unknown --export-quant-preset '{preset_name}'. Available presets: {available}")
+        cfg_to_write = build_auto_preset_config(weight_shapes, key)
+        validate_and_compile_layer_config(cfg_to_write, source=f"auto quant preset '{key}'")
+    parent_dir = os.path.dirname(output_path)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+    with open(output_path, "w", encoding="utf-8") as fh:
+        json.dump(cfg_to_write, fh, indent=2)
+    return output_path
 
 
 def format_quant_presets_table() -> str:
@@ -1077,14 +1088,33 @@ def largest_convrot_group_size(in_features: int, max_group_size: int = 256) -> O
 
 
 def read_safetensors_weight_shapes(input_file: str) -> Dict[str, Tuple[int, ...]]:
-    """Read `.weight` tensor shapes from safetensors metadata without materializing tensor data."""
+    """Read `.weight` tensor shapes directly from the safetensors JSON header without `safe_open` or mmap."""
     if not os.path.exists(input_file):
         raise FileNotFoundError(f"Input safetensors file not found: {input_file}")
+    if not os.path.isfile(input_file):
+        raise ValueError(f"Input safetensors path is not a file: {input_file}")
+    try:
+        file_size = os.path.getsize(input_file)
+        if file_size < 8:
+            raise ValueError(f"Invalid safetensors file (too small: {file_size} bytes): {input_file}")
+        with open(input_file, "rb") as fh:
+            header_size = struct.unpack("<Q", fh.read(8))[0]
+            if header_size == 0 or header_size > file_size - 8 or header_size > 100 * 1024 * 1024:
+                raise ValueError(f"Invalid safetensors header size ({header_size} bytes): {input_file}")
+            header = json.loads(fh.read(header_size).decode("utf-8"))
+    except (ValueError, OSError):
+        raise
+    except Exception as exc:
+        raise ValueError(f"Failed to read safetensors header from '{input_file}': {exc}") from exc
+    if not isinstance(header, dict):
+        raise ValueError(f"Invalid safetensors header object in '{input_file}'")
     shapes: Dict[str, Tuple[int, ...]] = {}
-    with safe_open(input_file, framework="pt", device="cpu") as f:
-        for key in f.keys():
-            if key.endswith(".weight"):
-                shapes[key] = tuple(int(dim) for dim in f.get_slice(key).get_shape())
+    for key, meta in header.items():
+        if key == "__metadata__" or not key.endswith(".weight"):
+            continue
+        if not isinstance(meta, dict) or "shape" not in meta:
+            raise ValueError(f"Invalid safetensors tensor metadata for '{key}' in '{input_file}'")
+        shapes[key] = tuple(int(dim) for dim in meta["shape"])
     return shapes
 
 

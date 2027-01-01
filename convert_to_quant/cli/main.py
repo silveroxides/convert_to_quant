@@ -14,7 +14,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
-from ..config.layer_config import AUTO_QUANT_PRESETS, MODEL_QUANT_PRESETS, export_quant_preset, format_quant_presets_table, generate_config_template, load_layer_config, load_quant_preset
+from ..config.layer_config import AUTO_QUANT_PRESETS, MODEL_QUANT_PRESETS, export_quant_preset, format_quant_presets_table, generate_config_template, get_all_quant_preset_names, load_layer_config, load_quant_preset
 from ..constants import DEFAULT_CHUNK_ELEM_BUDGET, MODEL_FILTERS, TARGET_FP8_DTYPE
 from ..formats.format_migration import convert_fp8_scaled_to_comfy_quant
 from ..formats.fp8_conversion import convert_to_fp8_scaled
@@ -83,6 +83,11 @@ def extract_filter_flags(args) -> dict:
 from ..utils.logging import setup_logging
 
 
+def _normalize_preset_name(value: str) -> str:
+    """Normalize a quantization preset name for case-insensitive CLI matching."""
+    return value.strip().lower()
+
+
 class _ListQuantPresetsAction(argparse.Action):
     """Print built-in per-model and auto_* consumer-GPU quantization presets and exit before -i/--input validation."""
 
@@ -97,6 +102,10 @@ class _ExportQuantPresetAction(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
         preset_name = values[0]
         preset_key = preset_name.strip().lower()
+        if preset_key not in AUTO_QUANT_PRESETS and preset_key not in MODEL_QUANT_PRESETS:
+            available = ", ".join(get_all_quant_preset_names())
+            parser.error(f"Unknown --export-quant-preset '{preset_name}'. Available presets: {available}")
+            return
         if preset_key in AUTO_QUANT_PRESETS:
             if len(values) not in (2, 3):
                 parser.error(
@@ -557,7 +566,7 @@ In JSON, backslashes must be doubled (\\\\. for literal dot). See DEVELOPMENT.md
     parser.add_argument(
         "--quant-preset",
         "--quant_preset",
-        type=str,
+        type=_normalize_preset_name,
         default=None,
         choices=sorted(list(MODEL_QUANT_PRESETS.keys()) + list(AUTO_QUANT_PRESETS.keys())),
         dest="quant_preset",
@@ -576,7 +585,7 @@ In JSON, backslashes must be doubled (\\\\. for literal dot). See DEVELOPMENT.md
         "--export-quant-preset",
         "--export_quant_preset",
         nargs="+",
-        metavar=("PRESET", "OUTPUT_JSON"),
+        metavar=("PRESET", "INPUT_OR_OUTPUT"),
         action=_ExportQuantPresetAction,
         dest="export_quant_preset",
         help=
@@ -733,8 +742,16 @@ def run_conversion(args, parser: Optional[argparse.ArgumentParser] = None):
     if no_row_chunking and ((chunk_budget is not None and chunk_budget > 0) or row_chunk_size is not None):
         parser.error("--no-row-chunking cannot be combined with --chunk-budget > 0 or --row-chunk-size.")
     quant_preset = getattr(args, "quant_preset", None)
+    if isinstance(quant_preset, str):
+        quant_preset = quant_preset.strip().lower()
+        args.quant_preset = quant_preset
+    if quant_preset and quant_preset not in MODEL_QUANT_PRESETS and quant_preset not in AUTO_QUANT_PRESETS:
+        available = ", ".join(get_all_quant_preset_names())
+        parser.error(f"Unknown --quant-preset '{quant_preset}'. Available presets: {available}")
     if quant_preset and getattr(args, "layer_config", None):
         parser.error("--quant-preset and --layer-config cannot be combined (use --export-quant-preset to customize).")
+    if quant_preset and getattr(args, "layer_config_fullmatch", False):
+        parser.error("--fullmatch only applies to --layer-config and cannot be combined with --quant-preset.")
     if quant_preset:
         args.comfy_quant = True
     has_layer_config = bool(getattr(args, "layer_config", None) or quant_preset)
@@ -1649,7 +1666,11 @@ def run_conversion(args, parser: Optional[argparse.ArgumentParser] = None):
     if getattr(args, "layer_config", None):
         layer_config_data = load_layer_config(args.layer_config)
     elif quant_preset:
-        layer_config_data = load_quant_preset(quant_preset, input_file=args.input)
+        try:
+            layer_config_data = load_quant_preset(quant_preset, input_file=args.input)
+        except (ValueError, RuntimeError, OSError) as exc:
+            parser.error(str(exc))
+            return
 
     # Call convert_to_fp8_scaled with explicit args (no **kwargs footgun)
     # Determine primary_format for NVFP4/MXFP8 mixed mode (when they fall through here)

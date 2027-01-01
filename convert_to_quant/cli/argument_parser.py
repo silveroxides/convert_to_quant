@@ -494,7 +494,7 @@ class MultiHelpArgumentParser(argparse.ArgumentParser):
                     print(line)
 
         print()
-        print("For built-in model quantization presets and --layer-config, see --help-presets (-hp).")
+        print("For built-in model and auto_* consumer-GPU presets and --layer-config, see --help-presets (-hp).")
         print()
 
     def _print_modes_help(self):

@@ -340,6 +340,51 @@ def test_quant_preset_cli_flags_and_actions(capsys):
         loaded_auto = load_layer_config(auto_json)
         assert loaded_auto["_auto_preset_summary"]["preset"] == "auto_wxa8"
 
+        # Hardening guards: case-insensitive preset parsing, --fullmatch conflict,
+        # checkpoint overwrite guard, unknown auto preset error, corrupt header, Python API.
+        args_ci = parser.parse_args(["-i", "model.safetensors", "--quant-preset", "AUTO_W4A8"])
+        assert args_ci.quant_preset == "auto_w4a8"
+
+        with pytest.raises(SystemExit) as exc_info:
+            args_fm = parser.parse_args(["-i", "model.safetensors", "--quant-preset", "gemma4_wxa8", "--fullmatch"])
+            run_conversion(args_fm, parser)
+        assert exc_info.value.code == 2
+
+        with open(dummy_model, "rb") as f:
+            original_dummy_bytes = f.read()
+        with pytest.raises(SystemExit) as exc_info:
+            parser.parse_args(["--export-quant-preset", "gemma4_wxa8", dummy_model])
+        assert exc_info.value.code == 2
+        capsys.readouterr()
+        with open(dummy_model, "rb") as f:
+            assert f.read() == original_dummy_bytes
+
+        capsys.readouterr()
+        with pytest.raises(SystemExit) as exc_info:
+            parser.parse_args(["--export-quant-preset", "auto_int9", dummy_model, os.path.join(tmp_dir, "unused.json")])
+        assert exc_info.value.code == 2
+        assert "Unknown --export-quant-preset" in capsys.readouterr().err
+
+        with pytest.raises(SystemExit) as exc_info:
+            parser.parse_args(["--export-quant-preset", "auto_wxa8"])
+        assert exc_info.value.code == 2
+        capsys.readouterr()
+
+        corrupt_model = os.path.join(tmp_dir, "corrupt.safetensors")
+        with open(corrupt_model, "wb") as f:
+            f.write(b"not-a-valid-safetensors-header")
+        with pytest.raises(SystemExit) as exc_info:
+            parser.parse_args(["--export-quant-preset", "auto_wxa8", corrupt_model, os.path.join(tmp_dir, "corrupt_out.json")])
+        assert exc_info.value.code == 2
+        capsys.readouterr()
+
+        import convert_to_quant
+
+        with pytest.raises(SystemExit) as exc_info:
+            convert_to_quant.quantize(dummy_model, quant_preset="AUTO_INT9")
+        assert exc_info.value.code == 2
+        capsys.readouterr()
+
 
 def test_w3a8_and_w5a8_cli_flags_and_choices():
     parser = get_parser()
