@@ -754,10 +754,11 @@ MODEL_QUANT_PRESETS: Dict[str, Dict[str, Any]] = {
     },
     "gemma4_int8_convrot": {
         "family": "gemma4",
-        "description": "Gemma-4 INT8 ConvRot-256: quantizes LM + audio/vision layers, skips 6 projection/embedder BF16 layers",
+        "description":
+        "Gemma-4 INT8 ConvRot-256: quantizes LM + audio/vision layers, skips projection/embedder BF16 layers (E2B/E4B/12B)",
         "config": {
             "_default": dict(_INT8_CONVROT_256),
-            r"(?:audio_model\.output_proj|audio_model\.subsample_conv_projection\.input_proj_linear|audio_projector\.embedding_projection|per_layer_model_projection|multi_modal_projector\.embedding_projection|vision_model\.patch_embedder\.input_proj)":
+            r"(?:audio_model\.output_proj|audio_model\.subsample_conv_projection\.input_proj_linear|audio_projector\.embedding_projection|per_layer_model_projection|multi_modal_projector\.embedding_projection|vision_model\.patch_embedder\.input_proj|vision_model\.patch_dense)":
             {
                 "skip": True
             },
@@ -887,4 +888,270 @@ def format_quant_presets_table() -> str:
         lines.append(f"\n[{family}]")
         for name, desc in items:
             lines.append(f"  {name:<30} {desc}")
+    return "\n".join(lines)
+
+
+# --- Architecture-Agnostic Shape-Aware Quantization Strategies (ComfyUI Keys Only) ---
+_STRATEGY_WXA8_TEMPLATES: Dict[str, Dict[str, Any]] = {
+    "w3a8": _W3A8_DEFAULT,
+    "w4a8": _W4A8_DEFAULT,
+    "w5a8": _W5A8_DEFAULT,
+    "w6a8": _W6A8_DEFAULT,
+}
+
+_INT8_CONVROT_BY_GS: Dict[int, Dict[str, Any]] = {
+    256: _INT8_CONVROT_256,
+    64: _INT8_CONVROT_64,
+    16: _INT8_CONVROT_16,
+}
+
+QUANT_STRATEGIES: Dict[str, Dict[str, Any]] = {
+    "int8_balanced": {
+        "description": "Universal consumer-GPU INT8 ConvRot (adaptive 256/64/16 from K) with BF16 bottleneck skips",
+        "tiers": {
+            "bottleneck": "skip",
+            "embedding": "int8",
+            "multimodal_encoder": "int8",
+            "lm_head": "int8",
+            "aux_head": "int8",
+            "lm_mlp": "int8",
+            "backbone": "int8",
+        },
+    },
+    "w4a8_balanced": {
+        "description":
+        "Consumer-GPU W4A8 ConvRot (asym_w4a8_int8) backbone + adaptive INT8 ConvRot embeddings/multimodal towers + BF16 skips",
+        "tiers": {
+            "bottleneck": "skip",
+            "embedding": "int8",
+            "multimodal_encoder": "int8",
+            "lm_head": "int8",
+            "aux_head": "int8",
+            "lm_mlp": "w4a8",
+            "backbone": "w4a8",
+        },
+    },
+    "wxa8_compact": {
+        "description":
+        "Qwen3.8-style mixed WxA8: W4A8 LM attn/backbone + W3A8 LM MLPs + W5A8 lm_head + W6A8 aux heads + adaptive INT8 embeddings/towers + BF16 skips",
+        "tiers": {
+            "bottleneck": "skip",
+            "embedding": "int8",
+            "multimodal_encoder": "int8",
+            "lm_head": "w5a8",
+            "aux_head": "w6a8",
+            "lm_mlp": "w3a8",
+            "backbone": "w4a8",
+        },
+    },
+    "w6a8_quality": {
+        "description":
+        "High-fidelity W6A8 ConvRot (w6a8_int8) backbone + adaptive INT8 ConvRot embeddings/multimodal towers + BF16 skips",
+        "tiers": {
+            "bottleneck": "skip",
+            "embedding": "int8",
+            "multimodal_encoder": "int8",
+            "lm_head": "int8",
+            "aux_head": "w6a8",
+            "lm_mlp": "w6a8",
+            "backbone": "w6a8",
+        },
+    },
+}
+
+# Strictly ComfyUI-format key classifiers (no raw HF Gemma 4 prefixes).
+_COMFYUI_BOTTLENECK_RE = re.compile(
+    r"vision_model\.patch_dense"
+    r"|vision_model\.patch_embedder\.input_proj"
+    r"|audio_projector\.embedding_projection"
+    r"|multi_modal_projector\.embedding_projection"
+    r"|audio_model\.output_proj"
+    r"|audio_model\.subsample_conv_projection\.input_proj_linear"
+    r"|per_layer_model_projection"
+    r"|visual\.merger\."
+    r"|visual\.pos_embed"
+    r"|linear_attn\.in_proj_[ab]$"
+    r"|mtp\.fc$"
+    r"|relative_attention_bias"
+    r"|embed_image_indicator"
+    r"|(?:^|\.)(?:x_embedder|pixel_embedder|patch_embed|ref_image_patch_embedder|img_in|vid_in|vid_out|txt_in|img_emb\.proj)"
+    r"|(?:^|\.)(?:audio_patch_proj|video_patch_proj|condition_proj|llm_cond_proj|input_proj)"
+    r"|(?:^|\.)(?:time_embed|t_embed|s_embed|time_in|vector_in|guidance_in|time_projection|time_caption_embed|time_text_embed|text_embedding)"
+    r"|(?:^|\.)(?:adaln_modulation|adaLN_modulation|adaln_proj|adaln_t_table)"
+    r"|(?:^|\.)(?:final_layer\.|head\.head|norm_out\.linear|proj_out$)"
+)
+_COMFYUI_EMBEDDING_RE = re.compile(r"(?:^|\.)(?:embed_tokens|embed_tokens_per_layer)$")
+_COMFYUI_MULTIMODAL_ENCODER_RE = re.compile(
+    r"(?:^|\.)(?:visual\.blocks\.|vision_model\.encoder\.layers\.|audio_model\.layers\.|token_refiner\.blocks\.|context_refiner\.|per_layer_input_gate|per_layer_projection)"
+)
+_COMFYUI_LM_HEAD_RE = re.compile(r"^lm_head$")
+_COMFYUI_AUX_HEAD_RE = re.compile(r"(?:^|\.)mtp\.layers\.")
+_COMFYUI_LM_MLP_RE = re.compile(r"(?:^|\.)layers\.\d+\.mlp\.(?:gate_proj|up_proj|down_proj|gate_up_proj)$")
+
+
+def largest_convrot_group_size(in_features: int, max_group_size: int = 256) -> Optional[int]:
+    """Return the largest supported ConvRot group size (256, 64, 16) dividing in_features, or None."""
+    if in_features <= 0:
+        return None
+    for gs in (256, 64, 16):
+        if gs <= max_group_size and in_features % gs == 0:
+            return gs
+    return None
+
+
+def read_safetensors_weight_shapes(input_file: str) -> Dict[str, Tuple[int, ...]]:
+    """Read `.weight` tensor shapes from safetensors metadata without materializing tensor data."""
+    if not os.path.exists(input_file):
+        raise FileNotFoundError(f"Input safetensors file not found: {input_file}")
+    shapes: Dict[str, Tuple[int, ...]] = {}
+    with safe_open(input_file, framework="pt", device="cpu") as f:
+        for key in f.keys():
+            if key.endswith(".weight"):
+                shapes[key] = tuple(int(dim) for dim in f.get_slice(key).get_shape())
+    return shapes
+
+
+def classify_comfyui_layer_role(base_key: str, shape: Tuple[int, ...]) -> str:
+    """Classify a ComfyUI-format layer weight into a semantic quantization tier role."""
+    if len(shape) != 2 or min(shape) < 16:
+        return "bottleneck"
+    key = base_key[:-7] if base_key.endswith(".weight") else base_key
+    if _COMFYUI_BOTTLENECK_RE.search(key):
+        return "bottleneck"
+    if _COMFYUI_EMBEDDING_RE.search(key):
+        return "embedding"
+    if _COMFYUI_LM_HEAD_RE.search(key):
+        return "lm_head"
+    if _COMFYUI_AUX_HEAD_RE.search(key):
+        return "aux_head"
+    if _COMFYUI_MULTIMODAL_ENCODER_RE.search(key):
+        return "multimodal_encoder"
+    if _COMFYUI_LM_MLP_RE.search(key):
+        return "lm_mlp"
+    return "backbone"
+
+
+def _resolve_strategy_entry(tier_kind: str, in_features: int) -> Tuple[Dict[str, Any], bool]:
+    """Resolve a tier kind for in_features, stepping down WxA8 -> adaptive INT8 (256/64/16) -> skip."""
+    if tier_kind == "skip":
+        return {"skip": True}, False
+    if tier_kind in _STRATEGY_WXA8_TEMPLATES:
+        template = _STRATEGY_WXA8_TEMPLATES[tier_kind]
+        gs = int(template["group_size"])
+        if in_features > 0 and in_features % 256 == 0 and in_features % gs == 0 and in_features % 32 == 0:
+            return dict(template), False
+        int8_gs = largest_convrot_group_size(in_features)
+        if int8_gs is not None:
+            return dict(_INT8_CONVROT_BY_GS[int8_gs]), True
+        return {"skip": True}, True
+    if tier_kind == "int8":
+        int8_gs = largest_convrot_group_size(in_features)
+        if int8_gs is not None:
+            return dict(_INT8_CONVROT_BY_GS[int8_gs]), int8_gs != 256
+        return {"skip": True}, True
+    raise ValueError(f"Unknown strategy tier '{tier_kind}'")
+
+
+def build_quant_strategy_config(weight_shapes: Dict[str, Tuple[int, ...]], strategy_name: str) -> Dict[str, Any]:
+    """Build a shape-aware layer config dict from `.weight` shapes and a named quantization strategy."""
+    key = strategy_name.strip().lower()
+    if key not in QUANT_STRATEGIES:
+        available = ", ".join(sorted(QUANT_STRATEGIES))
+        raise ValueError(f"Unknown --quant-strategy '{strategy_name}'. Available strategies: {available}")
+
+    strategy = QUANT_STRATEGIES[key]
+    tiers: Dict[str, str] = strategy["tiers"]
+
+    resolved_2d: List[Tuple[str, str, Dict[str, Any], bool]] = []
+    non_2d_count = 0
+    role_counts: Dict[str, int] = {}
+    format_counts: Dict[str, int] = {}
+    entry_counts: Dict[Tuple[Tuple[str, Any], ...], Tuple[int, Dict[str, Any]]] = {}
+    quantized_count = 0
+    skipped_count = 0
+    downgraded_count = 0
+
+    for tensor_key, shape in sorted(weight_shapes.items()):
+        if len(shape) != 2:
+            non_2d_count += 1
+            continue
+        base_key = tensor_key[:-7] if tensor_key.endswith(".weight") else tensor_key
+        in_features = int(shape[1])
+        role = classify_comfyui_layer_role(base_key, shape)
+        entry, downgraded = _resolve_strategy_entry(tiers[role], in_features)
+        resolved_2d.append((base_key, role, entry, downgraded))
+
+        role_counts[role] = role_counts.get(role, 0) + 1
+        if downgraded:
+            downgraded_count += 1
+        if entry.get("skip", False):
+            skipped_count += 1
+            format_counts["skip"] = format_counts.get("skip", 0) + 1
+        else:
+            quantized_count += 1
+            fmt_label = str(entry["format"])
+            if "convrot_group_size" in entry and fmt_label == "int8_tensorwise":
+                fmt_label = f"{fmt_label}_cr{entry['convrot_group_size']}"
+            format_counts[fmt_label] = format_counts.get(fmt_label, 0) + 1
+            sig = tuple(sorted(entry.items()))
+            prev_count, prev_entry = entry_counts.get(sig, (0, entry))
+            entry_counts[sig] = (prev_count + 1, prev_entry)
+
+    if entry_counts:
+        _, dominant_entry = max(entry_counts.items(), key=lambda item: (item[1][0], str(item[0])))
+        default_entry = dict(dominant_entry[1])
+    else:
+        default_entry = {"skip": True}
+
+    config: Dict[str, Any] = {
+        "_strategy_summary": {
+            "strategy": key,
+            "description": strategy["description"],
+            "total_2d_weights": len(resolved_2d),
+            "non_2d_weights": non_2d_count,
+            "quantized_2d_weights": quantized_count,
+            "skipped_2d_weights": skipped_count,
+            "downgraded_2d_weights": downgraded_count,
+            "role_counts": dict(sorted(role_counts.items())),
+            "format_counts": dict(sorted(format_counts.items())),
+        },
+        "_default": default_entry,
+    }
+
+    for base_key, _, entry, _ in resolved_2d:
+        if entry != default_entry:
+            config[f"^{re.escape(base_key)}$"] = dict(entry)
+
+    return config
+
+
+def load_quant_strategy(input_file: str, strategy_name: str) -> Dict[str, Any]:
+    """Build, validate, and compile a shape-aware quantization strategy for an input safetensors file."""
+    key = strategy_name.strip().lower()
+    if key not in QUANT_STRATEGIES:
+        available = ", ".join(sorted(QUANT_STRATEGIES))
+        raise ValueError(f"Unknown --quant-strategy '{strategy_name}'. Available strategies: {available}")
+    weight_shapes = read_safetensors_weight_shapes(input_file)
+    raw_config = build_quant_strategy_config(weight_shapes, key)
+    return validate_and_compile_layer_config(raw_config, source=f"quant strategy '{key}'")
+
+
+def export_quant_strategy(input_file: str, strategy_name: str, output_path: str) -> str:
+    """Build a shape-aware quantization strategy for input_file and write it to an editable JSON file."""
+    key = strategy_name.strip().lower()
+    if key not in QUANT_STRATEGIES:
+        available = ", ".join(sorted(QUANT_STRATEGIES))
+        raise ValueError(f"Unknown --export-quant-strategy '{strategy_name}'. Available strategies: {available}")
+    weight_shapes = read_safetensors_weight_shapes(input_file)
+    raw_config = build_quant_strategy_config(weight_shapes, key)
+    with open(output_path, "w", encoding="utf-8") as fh:
+        json.dump(raw_config, fh, indent=2)
+    return output_path
+
+
+def format_quant_strategies_table() -> str:
+    """Format built-in shape-aware quantization strategies for CLI display."""
+    lines = ["Available --quant-strategy profiles (ComfyUI shape-aware):", "=" * 60]
+    for name, entry in sorted(QUANT_STRATEGIES.items()):
+        lines.append(f"  {name:<20} {entry['description']}")
     return "\n".join(lines)

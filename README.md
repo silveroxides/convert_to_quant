@@ -53,6 +53,11 @@ ctq -i model.safetensors --quant-preset boogu_fp8_scaled --low-memory --save-qua
 # Export a preset to JSON to inspect or customize, then run with --layer-config
 ctq --export-quant-preset ideogram4_nvfp4_mixed ideogram4_nvfp4_mixed.json
 ctq -i model.safetensors --layer-config ideogram4_nvfp4_mixed.json --comfy-quant --low-memory
+
+# Architecture-aware auto-strategies (inspects tensor names & shapes from the model file)
+ctq --list-quant-strategies
+ctq -i model.safetensors --quant-strategy w4a8_balanced --low-memory
+ctq --export-quant-strategy wxa8_compact model.safetensors model_wxa8.json
 ```
 
 > [!NOTE]
@@ -110,7 +115,7 @@ ctq -i model.safetensors --nvfp4 --custom-layers "adaln_modulation|final_layer" 
 ctq -i model.safetensors --dry-run create-template
 ```
 
-**CLI Help Views:** `ctq --help` (core), `ctq -hf` (model filters), `ctq -hp` (model presets, layer-config), `ctq -ha` (LR tuning, chunking/OOM), `ctq -he` (formats/ConvRot), `ctq -hl` (learned rounding), `ctq -hm` (utility modes), `ctq -hlr` (LoRA extraction).
+**CLI Help Views:** `ctq --help` (core), `ctq -hf` (model filters), `ctq -hp` (model presets, strategies, layer-config), `ctq -ha` (LR tuning, chunking/OOM), `ctq -he` (formats/ConvRot), `ctq -hl` (learned rounding), `ctq -hm` (utility modes), `ctq -hlr` (LoRA extraction).
 
 ---
 

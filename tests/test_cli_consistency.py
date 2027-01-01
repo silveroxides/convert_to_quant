@@ -245,12 +245,18 @@ def test_quant_preset_cli_flags_and_actions(capsys):
     import os
     import tempfile
 
+    import torch
+    from safetensors.torch import save_file
+
     from convert_to_quant.config.layer_config import load_layer_config
 
     preset_dests = {
         "quant_preset",
         "list_quant_presets",
         "export_quant_preset",
+        "quant_strategy",
+        "list_quant_strategies",
+        "export_quant_strategy",
         "layer_config",
         "layer_config_fullmatch",
     }
@@ -262,7 +268,16 @@ def test_quant_preset_cli_flags_and_actions(capsys):
     standard_help = parser.format_help()
     assert "--help-presets" in standard_help
     assert "-hp" in standard_help
-    for flag in ("--quant-preset", "--list-quant-presets", "--export-quant-preset", "--layer-config", "--fullmatch"):
+    for flag in (
+        "--quant-preset",
+        "--list-quant-presets",
+        "--export-quant-preset",
+        "--quant-strategy",
+        "--list-quant-strategies",
+        "--export-quant-strategy",
+        "--layer-config",
+        "--fullmatch",
+    ):
         assert flag not in standard_help
 
     for help_flag in ("--help-presets", "-hp"):
@@ -270,7 +285,16 @@ def test_quant_preset_cli_flags_and_actions(capsys):
             parser.parse_args([help_flag])
         assert exc_info.value.code == 0
         preset_help = capsys.readouterr().out
-        for flag in ("--quant-preset", "--list-quant-presets", "--export-quant-preset", "--layer-config", "--fullmatch"):
+        for flag in (
+            "--quant-preset",
+            "--list-quant-presets",
+            "--export-quant-preset",
+            "--quant-strategy",
+            "--list-quant-strategies",
+            "--export-quant-strategy",
+            "--layer-config",
+            "--fullmatch",
+        ):
             assert flag in preset_help
 
     with pytest.raises(SystemExit) as exc_info:
@@ -285,6 +309,13 @@ def test_quant_preset_cli_flags_and_actions(capsys):
     assert "ideogram4_nvfp4_mixed" in list_out
     assert "qwen38_27b_wxa8_gptq" in list_out
 
+    with pytest.raises(SystemExit) as exc_info:
+        parser.parse_args(["--list-quant-strategies"])
+    assert exc_info.value.code == 0
+    strat_list_out = capsys.readouterr().out
+    for strategy_name in ("int8_balanced", "w4a8_balanced", "wxa8_compact", "w6a8_quality"):
+        assert strategy_name in strat_list_out
+
     with tempfile.TemporaryDirectory() as tmp_dir:
         out_json = os.path.join(tmp_dir, "boogu.json")
         with pytest.raises(SystemExit) as exc_info:
@@ -296,6 +327,30 @@ def test_quant_preset_cli_flags_and_actions(capsys):
         args = parser.parse_args(["-i", "model.safetensors", "--quant-preset", "boogu_fp8_scaled", "--layer-config", out_json])
         with pytest.raises(SystemExit) as exc_info:
             run_conversion(args, parser)
+        assert exc_info.value.code == 2
+
+        dummy_model = os.path.join(tmp_dir, "gemma4_dummy.safetensors")
+        save_file(
+            {
+                "vision_model.patch_dense.weight": torch.zeros((32, 256), dtype=torch.bfloat16),
+                "model.embed_tokens.weight": torch.zeros((32, 256), dtype=torch.bfloat16),
+                "model.layers.0.self_attn.q_proj.weight": torch.zeros((32, 256), dtype=torch.bfloat16),
+                "model.layers.0.mlp.down_proj.weight": torch.zeros((32, 256), dtype=torch.bfloat16),
+            },
+            dummy_model,
+        )
+        strat_json = os.path.join(tmp_dir, "wxa8.json")
+        with pytest.raises(SystemExit) as exc_info:
+            parser.parse_args(["--export-quant-strategy", "wxa8_compact", dummy_model, strat_json])
+        assert exc_info.value.code == 0
+        loaded_strat = load_layer_config(strat_json)
+        assert loaded_strat["_strategy_summary"]["strategy"] == "wxa8_compact"
+
+        conflict_args = parser.parse_args(
+            ["-i", dummy_model, "--quant-strategy", "w4a8_balanced", "--quant-preset", "boogu_fp8_scaled"]
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            run_conversion(conflict_args, parser)
         assert exc_info.value.code == 2
 
 

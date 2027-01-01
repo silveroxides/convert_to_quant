@@ -14,7 +14,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
-from ..config.layer_config import MODEL_QUANT_PRESETS, export_quant_preset, format_quant_presets_table, generate_config_template, load_layer_config, load_quant_preset
+from ..config.layer_config import MODEL_QUANT_PRESETS, QUANT_STRATEGIES, export_quant_preset, export_quant_strategy, format_quant_presets_table, format_quant_strategies_table, generate_config_template, load_layer_config, load_quant_preset, load_quant_strategy
 from ..constants import DEFAULT_CHUNK_ELEM_BUDGET, MODEL_FILTERS, TARGET_FP8_DTYPE
 from ..formats.format_migration import convert_fp8_scaled_to_comfy_quant
 from ..formats.fp8_conversion import convert_to_fp8_scaled
@@ -103,6 +103,36 @@ class _ExportQuantPresetAction(argparse.Action):
             parser.error(str(exc))
             return
         print(f"Exported quantization preset '{preset_name}' to {written}")
+        parser.exit(0)
+
+
+class _ListQuantStrategiesAction(argparse.Action):
+    """Print header-driven consumer-GPU quantization strategies and exit before -i/--input validation."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        print(format_quant_strategies_table())
+        parser.exit(0)
+
+
+class _ExportQuantStrategyAction(argparse.Action):
+    """Resolve and export a header-driven quantization strategy to JSON and exit before -i/--input validation."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if len(values) not in (2, 3):
+            parser.error("--export-quant-strategy requires 2 or 3 arguments: STRATEGY INPUT_SAFETENSORS [OUTPUT_JSON]")
+            return
+        strategy_name = values[0]
+        input_path = values[1]
+        out_path = (
+            values[2]
+            if len(values) == 3 else f"{os.path.splitext(input_path)[0]}_{strategy_name.strip().lower()}_layer_config.json"
+        )
+        try:
+            written = export_quant_strategy(input_path, strategy_name, out_path)
+        except (ValueError, RuntimeError, OSError) as exc:
+            parser.error(str(exc))
+            return
+        print(f"Exported quantization strategy '{strategy_name}' for '{input_path}' to {written}")
         parser.exit(0)
 
 
@@ -559,6 +589,34 @@ In JSON, backslashes must be doubled (\\\\. for literal dot). See DEVELOPMENT.md
         dest="export_quant_preset",
         help="Export a built-in --quant-preset configuration to an editable --layer-config JSON file and exit.",
     )
+    parser.add_argument(
+        "--quant-strategy",
+        "--quant_strategy",
+        type=str,
+        default=None,
+        choices=sorted(QUANT_STRATEGIES.keys()),
+        dest="quant_strategy",
+        help=
+        "Apply a header-driven consumer-GPU quantization strategy (resolves per-layer format from model safetensors header without altering legacy filter flags). See --list-quant-strategies.",
+    )
+    parser.add_argument(
+        "--list-quant-strategies",
+        "--list_quant_strategies",
+        nargs=0,
+        action=_ListQuantStrategiesAction,
+        dest="list_quant_strategies",
+        help="List all built-in --quant-strategy consumer-GPU profiles and exit.",
+    )
+    parser.add_argument(
+        "--export-quant-strategy",
+        "--export_quant_strategy",
+        nargs="+",
+        metavar=("STRATEGY INPUT_SAFETENSORS", "OUTPUT_JSON"),
+        action=_ExportQuantStrategyAction,
+        dest="export_quant_strategy",
+        help=
+        "Resolve a --quant-strategy against INPUT_SAFETENSORS and export an editable --layer-config JSON file (STRATEGY INPUT_SAFETENSORS [OUTPUT_JSON]) and exit.",
+    )
 
     # Dry run / template generation
     parser.add_argument(
@@ -710,10 +768,23 @@ def run_conversion(args, parser: Optional[argparse.ArgumentParser] = None):
     if no_row_chunking and ((chunk_budget is not None and chunk_budget > 0) or row_chunk_size is not None):
         parser.error("--no-row-chunking cannot be combined with --chunk-budget > 0 or --row-chunk-size.")
     quant_preset = getattr(args, "quant_preset", None)
-    if quant_preset and getattr(args, "layer_config", None):
-        parser.error("--quant-preset cannot be combined with --layer-config (use --export-quant-preset to customize).")
-    if quant_preset:
+    quant_strategy = getattr(args, "quant_strategy", None)
+    layer_config_path = getattr(args, "layer_config", None)
+    active_config_sources = [
+        flag for flag, active in (
+            ("--layer-config", bool(layer_config_path)),
+            ("--quant-preset", bool(quant_preset)),
+            ("--quant-strategy", bool(quant_strategy)),
+        ) if active
+    ]
+    if len(active_config_sources) > 1:
+        parser.error(
+            f"{' and '.join(active_config_sources)} cannot be combined "
+            "(use --export-quant-preset or --export-quant-strategy to customize)."
+        )
+    if quant_preset or quant_strategy:
         args.comfy_quant = True
+    has_layer_config = bool(layer_config_path or quant_preset or quant_strategy)
     if (oom_fallback_simple or oom_fallback_device != "cpu") and not oom_cpu_fallback:
         parser.error("--oom-fallback-simple and --oom-fallback-device require --oom-cpu-fallback.")
     if oom_cpu_fallback:
@@ -791,7 +862,7 @@ def run_conversion(args, parser: Optional[argparse.ArgumentParser] = None):
     # Handle NVFP4 quantization mode (separate workflow OR unified if mixing formats)
     if args.nvfp4:
         # Check if we need mixed format support
-        needs_mixing = args.custom_type or args.fallback or getattr(args, "layer_config", None) or quant_preset
+        needs_mixing = args.custom_type or args.fallback or has_layer_config
 
         if needs_mixing:
             # Route through unified path for mixed format support
@@ -919,7 +990,7 @@ def run_conversion(args, parser: Optional[argparse.ArgumentParser] = None):
     # Handle MXFP8 quantization mode (separate workflow OR unified if mixing formats)
     if args.mxfp8:
         # Check if we need mixed format support
-        needs_mixing = args.custom_type or args.fallback or getattr(args, "layer_config", None) or quant_preset
+        needs_mixing = args.custom_type or args.fallback or has_layer_config
 
         if needs_mixing:
             # Route through unified path for mixed format support
@@ -1018,7 +1089,7 @@ def run_conversion(args, parser: Optional[argparse.ArgumentParser] = None):
 
     # Handle INT4 ConvRot W4A4 quantization mode
     if args.int4:
-        needs_mixing = args.custom_type or args.fallback or getattr(args, "layer_config", None) or quant_preset
+        needs_mixing = args.custom_type or args.fallback or has_layer_config
         if needs_mixing:
             print("INT4 with custom/fallback/layer_config: using unified quantization path")
             if not args.output:
@@ -1098,7 +1169,7 @@ def run_conversion(args, parser: Optional[argparse.ArgumentParser] = None):
 
     # Handle W3A8 (w3a8_int8) ConvRot quantization mode
     if getattr(args, "w3a8", False):
-        needs_mixing = args.custom_type or args.fallback or getattr(args, "layer_config", None) or quant_preset
+        needs_mixing = args.custom_type or args.fallback or has_layer_config
         if needs_mixing:
             print("W3A8 with custom/fallback/layer_config: using unified quantization path")
             if not args.output:
@@ -1180,7 +1251,7 @@ def run_conversion(args, parser: Optional[argparse.ArgumentParser] = None):
 
     # Handle W4A8 (asym_w4a8_int8) ConvRot quantization mode
     if args.w4a8:
-        needs_mixing = args.custom_type or args.fallback or getattr(args, "layer_config", None) or quant_preset
+        needs_mixing = args.custom_type or args.fallback or has_layer_config
         if needs_mixing:
             print("W4A8 with custom/fallback/layer_config: using unified quantization path")
             if not args.output:
@@ -1262,7 +1333,7 @@ def run_conversion(args, parser: Optional[argparse.ArgumentParser] = None):
 
     # Handle W5A8 (w5a8_int8) ConvRot quantization mode
     if getattr(args, "w5a8", False):
-        needs_mixing = args.custom_type or args.fallback or getattr(args, "layer_config", None) or quant_preset
+        needs_mixing = args.custom_type or args.fallback or has_layer_config
         if needs_mixing:
             print("W5A8 with custom/fallback/layer_config: using unified quantization path")
             if not args.output:
@@ -1344,7 +1415,7 @@ def run_conversion(args, parser: Optional[argparse.ArgumentParser] = None):
 
     # Handle W6A8 (w6a8_int8) ConvRot quantization mode
     if args.w6a8:
-        needs_mixing = args.custom_type or args.fallback or getattr(args, "layer_config", None) or quant_preset
+        needs_mixing = args.custom_type or args.fallback or has_layer_config
         if needs_mixing:
             print("W6A8 with custom/fallback/layer_config: using unified quantization path")
             if not args.output:
@@ -1603,6 +1674,8 @@ def run_conversion(args, parser: Optional[argparse.ArgumentParser] = None):
         mixed_suffix = "mixed" if (has_filters or has_custom) else ""
         if quant_preset:
             output_file = f"{base}_{quant_preset}.safetensors"
+        elif quant_strategy:
+            output_file = f"{base}_{quant_strategy}.safetensors"
         else:
             output_file = f"{base}_{prefix}{format_str}{mixed_suffix}{scaling_str}.safetensors"
     else:
@@ -1626,6 +1699,8 @@ def run_conversion(args, parser: Optional[argparse.ArgumentParser] = None):
         layer_config_data = load_layer_config(args.layer_config)
     elif quant_preset:
         layer_config_data = load_quant_preset(quant_preset)
+    elif quant_strategy:
+        layer_config_data = load_quant_strategy(args.input, quant_strategy)
 
     # Call convert_to_fp8_scaled with explicit args (no **kwargs footgun)
     # Determine primary_format for NVFP4/MXFP8 mixed mode (when they fall through here)
@@ -1640,9 +1715,9 @@ def run_conversion(args, parser: Optional[argparse.ArgumentParser] = None):
         primary_format = "w5a8"
     elif args.w6a8:
         primary_format = "w6a8"
-    elif args.nvfp4 and (args.custom_type or args.fallback or getattr(args, "layer_config", None) or quant_preset):
+    elif args.nvfp4 and (args.custom_type or args.fallback or has_layer_config):
         primary_format = "nvfp4"
-    elif args.mxfp8 and (args.custom_type or args.fallback or getattr(args, "layer_config", None) or quant_preset):
+    elif args.mxfp8 and (args.custom_type or args.fallback or has_layer_config):
         primary_format = "mxfp8"
 
     convert_to_fp8_scaled(

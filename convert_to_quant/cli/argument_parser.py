@@ -57,6 +57,10 @@ PRESET_ARGS = {
     "quant_preset",
     "list_quant_presets",
     "export_quant_preset",
+    # Header-driven consumer-GPU quantization strategies
+    "quant_strategy",
+    "list_quant_strategies",
+    "export_quant_strategy",
     # Custom per-layer JSON configuration
     "layer_config",
     "layer_config_fullmatch",
@@ -382,6 +386,19 @@ class MultiHelpArgumentParser(argparse.ArgumentParser):
         print()
         print("Run 'ctq --list-quant-presets' to list all built-in model presets.")
         print()
+        print("Header-Driven Consumer-GPU Quantization Strategies:")
+        print("-" * 40)
+
+        strategy_args = ["quant_strategy", "list_quant_strategies", "export_quant_strategy"]
+        for action in self._all_actions:
+            if self._get_dest_name(action) in strategy_args:
+                line = self._format_action_help(action)
+                if line:
+                    print(line)
+
+        print()
+        print("Run 'ctq --list-quant-strategies' to inspect consumer-GPU strategy profiles.")
+        print()
         print("Custom Per-Layer JSON Configuration:")
         print("-" * 40)
 
@@ -624,9 +641,11 @@ class MultiHelpArgumentParser(argparse.ArgumentParser):
         )
         formatter.add_text("  --help-filters, -hf         Show model-specific exclusion filters")
         formatter.add_text("                              (t5xxl, hunyuan, wan, qwen, etc.)")
-        formatter.add_text("  --help-presets, -hp         Show built-in model quantization presets and layer-config options")
         formatter.add_text(
-            "                              (quant-preset, list-quant-presets, export-quant-preset, layer-config, fullmatch)"
+            "  --help-presets, -hp         Show model presets, consumer-GPU strategies, and layer-config options"
+        )
+        formatter.add_text(
+            "                              (quant-preset, quant-strategy, list-quant-*, export-quant-*, layer-config, fullmatch)"
         )
         formatter.add_text("  --help-advanced, -ha        Show advanced LR tuning, early stopping, chunking, and OOM recovery")
         formatter.add_text("                              (lr-gamma, lr-patience, early-stop-*, chunk-budget, oom-*, etc.)")

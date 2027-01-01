@@ -9,7 +9,7 @@ had no branch for those formats. See BUG_layer_config_nvfp4.md.
 
 import unittest
 
-from convert_to_quant.config.layer_config import MODEL_QUANT_PRESETS, get_layer_settings, load_quant_preset
+from convert_to_quant.config.layer_config import MODEL_QUANT_PRESETS, build_quant_strategy_config, get_layer_settings, load_quant_preset, validate_and_compile_layer_config
 from convert_to_quant.formats.fp8_conversion import resolve_layer_config_format
 from convert_to_quant.utils.convrot import find_max_compatible_group_size
 
@@ -172,6 +172,102 @@ class TestModelQuantPresetsAndConvrotCap(unittest.TestCase):
         self.assertTrue(
             get_layer_settings("model.language_model.layers.0.mlp.down_proj.weight", hd_mxfp8)["full_precision_matrix_mult"]
         )
+
+        g4_int8 = load_quant_preset("gemma4_int8_convrot")
+        self.assertTrue(get_layer_settings("vision_model.patch_dense.weight", g4_int8)["skip"])
+        self.assertTrue(get_layer_settings("vision_model.patch_embedder.input_proj.weight", g4_int8)["skip"])
+        self.assertTrue(get_layer_settings("audio_projector.embedding_projection.weight", g4_int8)["skip"])
+        self.assertEqual(
+            get_layer_settings("model.layers.0.self_attn.q_proj.weight", g4_int8)["format"],
+            "int8_tensorwise",
+        )
+
+    def test_quant_strategy_compiler_comfyui_models_and_geometry_fallbacks(self):
+        gemma4_12b_shapes = {
+            "vision_model.patch_dense.weight": (1152, 768),
+            "vision_model.patch_embedder.input_proj.weight": (1152, 768),
+            "multi_modal_projector.embedding_projection.weight": (3840, 1152),
+            "audio_projector.embedding_projection.weight": (3840, 1536),
+            "per_layer_model_projection.weight": (256, 3840),
+            "model.embed_tokens.weight": (262144, 3840),
+            "model.layers.0.self_attn.q_proj.weight": (4096, 3840),
+            "model.layers.0.mlp.down_proj.weight": (3840, 15360),
+        }
+
+        for strategy_name, expected_down_fmt in (
+            ("w4a8_balanced", "asym_w4a8_int8"),
+            ("wxa8_compact", "w3a8_int8"),
+        ):
+            raw_cfg = build_quant_strategy_config(gemma4_12b_shapes, strategy_name)
+            self.assertEqual(raw_cfg["_strategy_summary"]["strategy"], strategy_name)
+            compiled = validate_and_compile_layer_config(raw_cfg)
+
+            for proj_key in (
+                "vision_model.patch_dense.weight",
+                "vision_model.patch_embedder.input_proj.weight",
+                "multi_modal_projector.embedding_projection.weight",
+                "audio_projector.embedding_projection.weight",
+                "per_layer_model_projection.weight",
+            ):
+                self.assertTrue(get_layer_settings(proj_key, compiled)["skip"], f"{strategy_name}: {proj_key}")
+
+            emb_cfg = get_layer_settings("model.embed_tokens.weight", compiled)
+            self.assertEqual(emb_cfg["format"], "int8_tensorwise")
+            self.assertEqual(emb_cfg["convrot_group_size"], 256)
+
+            q_cfg = get_layer_settings("model.layers.0.self_attn.q_proj.weight", compiled)
+            self.assertEqual(q_cfg["format"], "asym_w4a8_int8")
+
+            down_cfg = get_layer_settings("model.layers.0.mlp.down_proj.weight", compiled)
+            self.assertEqual(down_cfg["format"], expected_down_fmt)
+
+        mixed_shapes = {
+            "lm_head.weight": (151936, 5120),
+            "mtp.layers.0.mlp.down_proj.weight": (5120, 17408),
+            "mtp.fc.weight": (5120, 10240),
+            "model.layers.0.linear_attn.in_proj_a.weight": (48, 5120),
+            "visual.blocks.0.attn.qkv.weight": (3456, 1152),
+            "visual.blocks.0.mlp.linear_fc2.weight": (1152, 4304),
+            "vision_model.encoder.layers.0.mlp.down_proj.linear.weight": (768, 3072),
+            "audio_model.layers.0.feed_forward1.ffw_layer_1.linear.weight": (6144, 1536),
+            "model.layers.1.self_attn.q_proj.weight": (1024, 192),
+            "model.layers.2.self_attn.q_proj.weight": (1024, 80),
+            "model.layers.3.self_attn.q_proj.weight": (1024, 24),
+            "model.layers.4.self_attn.q_proj.weight": (1024, 8),
+        }
+
+        mixed_cfg = validate_and_compile_layer_config(build_quant_strategy_config(mixed_shapes, "wxa8_compact"))
+        self.assertEqual(get_layer_settings("lm_head.weight", mixed_cfg)["format"], "w5a8_int8")
+        self.assertEqual(get_layer_settings("mtp.layers.0.mlp.down_proj.weight", mixed_cfg)["format"], "w6a8_int8")
+        self.assertTrue(get_layer_settings("mtp.fc.weight", mixed_cfg)["skip"])
+        self.assertTrue(get_layer_settings("model.layers.0.linear_attn.in_proj_a.weight", mixed_cfg)["skip"])
+
+        vis_qkv_cfg = get_layer_settings("visual.blocks.0.attn.qkv.weight", mixed_cfg)
+        self.assertEqual(vis_qkv_cfg["format"], "int8_tensorwise")
+        self.assertEqual(vis_qkv_cfg["convrot_group_size"], 64)
+
+        vis_fc2_cfg = get_layer_settings("visual.blocks.0.mlp.linear_fc2.weight", mixed_cfg)
+        self.assertEqual(vis_fc2_cfg["format"], "int8_tensorwise")
+        self.assertEqual(vis_fc2_cfg["convrot_group_size"], 16)
+
+        g4_vis_cfg = get_layer_settings("vision_model.encoder.layers.0.mlp.down_proj.linear.weight", mixed_cfg)
+        self.assertEqual(g4_vis_cfg["format"], "int8_tensorwise")
+        self.assertEqual(g4_vis_cfg["convrot_group_size"], 256)
+
+        g4_aud_cfg = get_layer_settings("audio_model.layers.0.feed_forward1.ffw_layer_1.linear.weight", mixed_cfg)
+        self.assertEqual(g4_aud_cfg["format"], "int8_tensorwise")
+        self.assertEqual(g4_aud_cfg["convrot_group_size"], 256)
+
+        narrow_192_cfg = get_layer_settings("model.layers.1.self_attn.q_proj.weight", mixed_cfg)
+        self.assertEqual(narrow_192_cfg["format"], "int8_tensorwise")
+        self.assertEqual(narrow_192_cfg["convrot_group_size"], 64)
+
+        narrow_80_cfg = get_layer_settings("model.layers.2.self_attn.q_proj.weight", mixed_cfg)
+        self.assertEqual(narrow_80_cfg["format"], "int8_tensorwise")
+        self.assertEqual(narrow_80_cfg["convrot_group_size"], 16)
+
+        self.assertTrue(get_layer_settings("model.layers.3.self_attn.q_proj.weight", mixed_cfg)["skip"])
+        self.assertTrue(get_layer_settings("model.layers.4.self_attn.q_proj.weight", mixed_cfg)["skip"])
 
     def test_find_max_compatible_group_size_with_max_cap(self):
         self.assertEqual(find_max_compatible_group_size(4096, min_group_size=16, max_group_size=256), 256)
