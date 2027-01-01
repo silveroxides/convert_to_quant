@@ -9,7 +9,7 @@ had no branch for those formats. See BUG_layer_config_nvfp4.md.
 
 import unittest
 
-from convert_to_quant.config.layer_config import MODEL_QUANT_PRESETS, build_quant_strategy_config, get_layer_settings, load_quant_preset, validate_and_compile_layer_config
+from convert_to_quant.config.layer_config import MODEL_QUANT_PRESETS, build_auto_preset_config, get_layer_settings, load_quant_preset, validate_and_compile_layer_config
 from convert_to_quant.formats.fp8_conversion import resolve_layer_config_format
 from convert_to_quant.utils.convrot import find_max_compatible_group_size
 
@@ -205,7 +205,10 @@ class TestModelQuantPresetsAndConvrotCap(unittest.TestCase):
         self.assertEqual(get_layer_settings("model.embed_tokens.weight", g4_w6a8)["format"], "int8_tensorwise")
 
         from convert_to_quant.config.layer_config import format_quant_presets_table
-        self.assertIn("--list-quant-strategies", format_quant_presets_table())
+        table = format_quant_presets_table()
+        self.assertIn("[auto]", table)
+        self.assertIn("auto_w4a8", table)
+        self.assertIn("auto_wxa8", table)
 
     def test_quant_strategy_compiler_comfyui_models_and_geometry_fallbacks(self):
         gemma4_12b_shapes = {
@@ -219,12 +222,12 @@ class TestModelQuantPresetsAndConvrotCap(unittest.TestCase):
             "model.layers.0.mlp.down_proj.weight": (3840, 15360),
         }
 
-        for strategy_name, expected_down_fmt in (
-            ("w4a8_balanced", "asym_w4a8_int8"),
-            ("wxa8_compact", "w3a8_int8"),
+        for preset_name, expected_down_fmt in (
+            ("auto_w4a8", "asym_w4a8_int8"),
+            ("auto_wxa8", "w3a8_int8"),
         ):
-            raw_cfg = build_quant_strategy_config(gemma4_12b_shapes, strategy_name)
-            self.assertEqual(raw_cfg["_strategy_summary"]["strategy"], strategy_name)
+            raw_cfg = build_auto_preset_config(gemma4_12b_shapes, preset_name)
+            self.assertEqual(raw_cfg["_auto_preset_summary"]["preset"], preset_name)
             compiled = validate_and_compile_layer_config(raw_cfg)
 
             for proj_key in (
@@ -234,7 +237,7 @@ class TestModelQuantPresetsAndConvrotCap(unittest.TestCase):
                 "audio_projector.embedding_projection.weight",
                 "per_layer_model_projection.weight",
             ):
-                self.assertTrue(get_layer_settings(proj_key, compiled)["skip"], f"{strategy_name}: {proj_key}")
+                self.assertTrue(get_layer_settings(proj_key, compiled)["skip"], f"{preset_name}: {proj_key}")
 
             emb_cfg = get_layer_settings("model.embed_tokens.weight", compiled)
             self.assertEqual(emb_cfg["format"], "int8_tensorwise")
@@ -261,7 +264,7 @@ class TestModelQuantPresetsAndConvrotCap(unittest.TestCase):
             "model.layers.4.self_attn.q_proj.weight": (1024, 8),
         }
 
-        mixed_cfg = validate_and_compile_layer_config(build_quant_strategy_config(mixed_shapes, "wxa8_compact"))
+        mixed_cfg = validate_and_compile_layer_config(build_auto_preset_config(mixed_shapes, "auto_wxa8"))
         self.assertEqual(get_layer_settings("lm_head.weight", mixed_cfg)["format"], "w5a8_int8")
         self.assertEqual(get_layer_settings("mtp.layers.0.mlp.down_proj.weight", mixed_cfg)["format"], "w6a8_int8")
         self.assertTrue(get_layer_settings("mtp.fc.weight", mixed_cfg)["skip"])
@@ -305,7 +308,7 @@ class TestModelQuantPresetsAndConvrotCap(unittest.TestCase):
             unseen_shapes[f"core_stack.{i}.attn.weight"] = (2048, 2048)
             unseen_shapes[f"core_stack.{i}.tiny_gate.weight"] = (32, 2048)
 
-        unseen_raw = build_quant_strategy_config(unseen_shapes, "w4a8_balanced")
+        unseen_raw = build_auto_preset_config(unseen_shapes, "auto_w4a8")
         unseen_cfg = validate_and_compile_layer_config(unseen_raw)
         self.assertTrue(get_layer_settings("video_stem.proj.weight", unseen_cfg)["skip"])
         vocab_cfg = get_layer_settings("vocab_table.weight", unseen_cfg)
@@ -324,10 +327,10 @@ class TestModelQuantPresetsAndConvrotCap(unittest.TestCase):
             flux_shapes[f"double_blocks.{i}.txt_attn.weight"] = (2048, 2048)
             flux_shapes[f"single_blocks.{i}.linear1.weight"] = (2048, 2048)
 
-        flux_raw = build_quant_strategy_config(flux_shapes, "w4a8_balanced")
+        flux_raw = build_auto_preset_config(flux_shapes, "auto_w4a8")
         flux_cfg = validate_and_compile_layer_config(flux_raw)
         self.assertEqual(
-            set(flux_raw["_strategy_summary"]["structural_graph"]["primary_stacks"]),
+            set(flux_raw["_auto_preset_summary"]["structural_graph"]["primary_stacks"]),
             {"double_blocks", "single_blocks"},
         )
         self.assertEqual(get_layer_settings("double_blocks.3.img_attn.weight", flux_cfg)["format"], "asym_w4a8_int8")
@@ -335,10 +338,10 @@ class TestModelQuantPresetsAndConvrotCap(unittest.TestCase):
 
         # 3. 20-block Video DiT boundary-block protection (b = max(1, min(4, 20 // 10)) = 2)
         dit20_shapes = {f"blocks.{i}.attn.weight": (2048, 2048) for i in range(20)}
-        dit20_raw = build_quant_strategy_config(dit20_shapes, "w4a8_balanced")
+        dit20_raw = build_auto_preset_config(dit20_shapes, "auto_w4a8")
         dit20_cfg = validate_and_compile_layer_config(dit20_raw)
         self.assertEqual(
-            dit20_raw["_strategy_summary"]["structural_graph"]["boundary_blocks_protected"],
+            dit20_raw["_auto_preset_summary"]["structural_graph"]["boundary_blocks_protected"],
             {"blocks": [0, 1, 18, 19]},
         )
         for i in range(20):
@@ -355,9 +358,9 @@ class TestModelQuantPresetsAndConvrotCap(unittest.TestCase):
             llm16_shapes[f"model.layers.{i}.self_attn.q_proj.weight"] = (4096, 3840)
             llm16_shapes[f"model.layers.{i}.mlp.down_proj.weight"] = (3840, 15360)
 
-        llm16_raw = build_quant_strategy_config(llm16_shapes, "wxa8_compact")
+        llm16_raw = build_auto_preset_config(llm16_shapes, "auto_wxa8")
         llm16_cfg = validate_and_compile_layer_config(llm16_raw)
-        self.assertEqual(llm16_raw["_strategy_summary"]["structural_graph"]["boundary_blocks_protected"], {})
+        self.assertEqual(llm16_raw["_auto_preset_summary"]["structural_graph"]["boundary_blocks_protected"], {})
         for i in (0, 7, 15):
             self.assertEqual(
                 get_layer_settings(f"model.layers.{i}.self_attn.q_proj.weight", llm16_cfg)["format"],

@@ -254,9 +254,6 @@ def test_quant_preset_cli_flags_and_actions(capsys):
         "quant_preset",
         "list_quant_presets",
         "export_quant_preset",
-        "quant_strategy",
-        "list_quant_strategies",
-        "export_quant_strategy",
         "layer_config",
         "layer_config_fullmatch",
     }
@@ -272,9 +269,6 @@ def test_quant_preset_cli_flags_and_actions(capsys):
         "--quant-preset",
         "--list-quant-presets",
         "--export-quant-preset",
-        "--quant-strategy",
-        "--list-quant-strategies",
-        "--export-quant-strategy",
         "--layer-config",
         "--fullmatch",
     ):
@@ -289,9 +283,6 @@ def test_quant_preset_cli_flags_and_actions(capsys):
             "--quant-preset",
             "--list-quant-presets",
             "--export-quant-preset",
-            "--quant-strategy",
-            "--list-quant-strategies",
-            "--export-quant-strategy",
             "--layer-config",
             "--fullmatch",
         ):
@@ -308,13 +299,16 @@ def test_quant_preset_cli_flags_and_actions(capsys):
     assert "boogu_fp8_scaled" in list_out
     assert "ideogram4_nvfp4_mixed" in list_out
     assert "qwen38_27b_wxa8_gptq" in list_out
-
-    with pytest.raises(SystemExit) as exc_info:
-        parser.parse_args(["--list-quant-strategies"])
-    assert exc_info.value.code == 0
-    strat_list_out = capsys.readouterr().out
-    for strategy_name in ("int8_balanced", "w4a8_balanced", "wxa8_compact", "w6a8_quality"):
-        assert strategy_name in strat_list_out
+    for preset_name in (
+        "auto_int8",
+        "auto_w4a8",
+        "auto_wxa8",
+        "auto_w6a8",
+        "gemma4_w4a8",
+        "gemma4_wxa8",
+        "gemma4_w6a8",
+    ):
+        assert preset_name in list_out
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         out_json = os.path.join(tmp_dir, "boogu.json")
@@ -339,19 +333,12 @@ def test_quant_preset_cli_flags_and_actions(capsys):
             },
             dummy_model,
         )
-        strat_json = os.path.join(tmp_dir, "wxa8.json")
+        auto_json = os.path.join(tmp_dir, "auto_wxa8.json")
         with pytest.raises(SystemExit) as exc_info:
-            parser.parse_args(["--export-quant-strategy", "wxa8_compact", dummy_model, strat_json])
+            parser.parse_args(["--export-quant-preset", "auto_wxa8", dummy_model, auto_json])
         assert exc_info.value.code == 0
-        loaded_strat = load_layer_config(strat_json)
-        assert loaded_strat["_strategy_summary"]["strategy"] == "wxa8_compact"
-
-        conflict_args = parser.parse_args(
-            ["-i", dummy_model, "--quant-strategy", "w4a8_balanced", "--quant-preset", "boogu_fp8_scaled"]
-        )
-        with pytest.raises(SystemExit) as exc_info:
-            run_conversion(conflict_args, parser)
-        assert exc_info.value.code == 2
+        loaded_auto = load_layer_config(auto_json)
+        assert loaded_auto["_auto_preset_summary"]["preset"] == "auto_wxa8"
 
 
 def test_w3a8_and_w5a8_cli_flags_and_choices():

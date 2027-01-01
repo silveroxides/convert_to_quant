@@ -14,7 +14,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
-from ..config.layer_config import MODEL_QUANT_PRESETS, QUANT_STRATEGIES, export_quant_preset, export_quant_strategy, format_quant_presets_table, format_quant_strategies_table, generate_config_template, load_layer_config, load_quant_preset, load_quant_strategy
+from ..config.layer_config import AUTO_QUANT_PRESETS, MODEL_QUANT_PRESETS, export_quant_preset, format_quant_presets_table, generate_config_template, load_layer_config, load_quant_preset
 from ..constants import DEFAULT_CHUNK_ELEM_BUDGET, MODEL_FILTERS, TARGET_FP8_DTYPE
 from ..formats.format_migration import convert_fp8_scaled_to_comfy_quant
 from ..formats.fp8_conversion import convert_to_fp8_scaled
@@ -84,7 +84,7 @@ from ..utils.logging import setup_logging
 
 
 class _ListQuantPresetsAction(argparse.Action):
-    """Print built-in per-model quantization presets and exit before -i/--input validation."""
+    """Print built-in per-model and auto_* consumer-GPU quantization presets and exit before -i/--input validation."""
 
     def __call__(self, parser, namespace, values, option_string=None):
         print(format_quant_presets_table())
@@ -96,44 +96,36 @@ class _ExportQuantPresetAction(argparse.Action):
 
     def __call__(self, parser, namespace, values, option_string=None):
         preset_name = values[0]
-        out_path = values[1] if len(values) > 1 else f"{preset_name.strip().lower()}_layer_config.json"
-        try:
-            written = export_quant_preset(preset_name, out_path)
-        except ValueError as exc:
-            parser.error(str(exc))
-            return
-        print(f"Exported quantization preset '{preset_name}' to {written}")
-        parser.exit(0)
-
-
-class _ListQuantStrategiesAction(argparse.Action):
-    """Print header-driven consumer-GPU quantization strategies and exit before -i/--input validation."""
-
-    def __call__(self, parser, namespace, values, option_string=None):
-        print(format_quant_strategies_table())
-        parser.exit(0)
-
-
-class _ExportQuantStrategyAction(argparse.Action):
-    """Resolve and export a header-driven quantization strategy to JSON and exit before -i/--input validation."""
-
-    def __call__(self, parser, namespace, values, option_string=None):
-        if len(values) not in (2, 3):
-            parser.error("--export-quant-strategy requires 2 or 3 arguments: STRATEGY INPUT_SAFETENSORS [OUTPUT_JSON]")
-            return
-        strategy_name = values[0]
-        input_path = values[1]
-        out_path = (
-            values[2]
-            if len(values) == 3 else f"{os.path.splitext(input_path)[0]}_{strategy_name.strip().lower()}_layer_config.json"
-        )
-        try:
-            written = export_quant_strategy(input_path, strategy_name, out_path)
-        except (ValueError, RuntimeError, OSError) as exc:
-            parser.error(str(exc))
-            return
-        print(f"Exported quantization strategy '{strategy_name}' for '{input_path}' to {written}")
-        parser.exit(0)
+        preset_key = preset_name.strip().lower()
+        if preset_key in AUTO_QUANT_PRESETS:
+            if len(values) not in (2, 3):
+                parser.error(
+                    "--export-quant-preset for auto_* presets requires 2 or 3 arguments: "
+                    "PRESET INPUT_SAFETENSORS [OUTPUT_JSON]"
+                )
+                return
+            input_path = values[1]
+            out_path = (values[2] if len(values) == 3 else f"{os.path.splitext(input_path)[0]}_{preset_key}_layer_config.json")
+            try:
+                written = export_quant_preset(preset_name, out_path, input_file=input_path)
+            except (ValueError, RuntimeError, OSError) as exc:
+                parser.error(str(exc))
+                return
+            print(f"Exported quantization preset '{preset_name}' for '{input_path}' to {written}")
+            parser.exit(0)
+        else:
+            if len(values) not in (1, 2):
+                parser.error("--export-quant-preset for model presets requires 1 or 2 arguments: "
+                             "PRESET [OUTPUT_JSON]")
+                return
+            out_path = values[1] if len(values) > 1 else f"{preset_key}_layer_config.json"
+            try:
+                written = export_quant_preset(preset_name, out_path)
+            except (ValueError, RuntimeError, OSError) as exc:
+                parser.error(str(exc))
+                return
+            print(f"Exported quantization preset '{preset_name}' to {written}")
+            parser.exit(0)
 
 
 def get_parser() -> MultiHelpArgumentParser:
@@ -567,10 +559,10 @@ In JSON, backslashes must be doubled (\\\\. for literal dot). See DEVELOPMENT.md
         "--quant_preset",
         type=str,
         default=None,
-        choices=sorted(MODEL_QUANT_PRESETS.keys()),
+        choices=sorted(list(MODEL_QUANT_PRESETS.keys()) + list(AUTO_QUANT_PRESETS.keys())),
         dest="quant_preset",
         help=
-        "Apply a verified built-in per-model, per-format quantization preset (dedicated path; does not alter existing model filter flags). See --list-quant-presets.",
+        "Apply a verified built-in per-model preset or header-driven auto_* consumer-GPU preset (dedicated path; does not alter existing model filter flags). See --list-quant-presets.",
     )
     parser.add_argument(
         "--list-quant-presets",
@@ -578,7 +570,7 @@ In JSON, backslashes must be doubled (\\\\. for literal dot). See DEVELOPMENT.md
         nargs=0,
         action=_ListQuantPresetsAction,
         dest="list_quant_presets",
-        help="List all built-in --quant-preset configurations and exit.",
+        help="List all built-in --quant-preset configurations (per-model and auto_*) and exit.",
     )
     parser.add_argument(
         "--export-quant-preset",
@@ -587,35 +579,8 @@ In JSON, backslashes must be doubled (\\\\. for literal dot). See DEVELOPMENT.md
         metavar=("PRESET", "OUTPUT_JSON"),
         action=_ExportQuantPresetAction,
         dest="export_quant_preset",
-        help="Export a built-in --quant-preset configuration to an editable --layer-config JSON file and exit.",
-    )
-    parser.add_argument(
-        "--quant-strategy",
-        "--quant_strategy",
-        type=str,
-        default=None,
-        choices=sorted(QUANT_STRATEGIES.keys()),
-        dest="quant_strategy",
         help=
-        "Apply a header-driven consumer-GPU quantization strategy (resolves per-layer format from model safetensors header without altering legacy filter flags). See --list-quant-strategies.",
-    )
-    parser.add_argument(
-        "--list-quant-strategies",
-        "--list_quant_strategies",
-        nargs=0,
-        action=_ListQuantStrategiesAction,
-        dest="list_quant_strategies",
-        help="List all built-in --quant-strategy consumer-GPU profiles and exit.",
-    )
-    parser.add_argument(
-        "--export-quant-strategy",
-        "--export_quant_strategy",
-        nargs="+",
-        metavar=("STRATEGY INPUT_SAFETENSORS", "OUTPUT_JSON"),
-        action=_ExportQuantStrategyAction,
-        dest="export_quant_strategy",
-        help=
-        "Resolve a --quant-strategy against INPUT_SAFETENSORS and export an editable --layer-config JSON file (STRATEGY INPUT_SAFETENSORS [OUTPUT_JSON]) and exit.",
+        "Export a built-in --quant-preset configuration to an editable --layer-config JSON file and exit (PRESET [OUTPUT_JSON] for model presets, or auto_* INPUT_SAFETENSORS [OUTPUT_JSON] for header-driven auto presets).",
     )
 
     # Dry run / template generation
@@ -768,23 +733,11 @@ def run_conversion(args, parser: Optional[argparse.ArgumentParser] = None):
     if no_row_chunking and ((chunk_budget is not None and chunk_budget > 0) or row_chunk_size is not None):
         parser.error("--no-row-chunking cannot be combined with --chunk-budget > 0 or --row-chunk-size.")
     quant_preset = getattr(args, "quant_preset", None)
-    quant_strategy = getattr(args, "quant_strategy", None)
-    layer_config_path = getattr(args, "layer_config", None)
-    active_config_sources = [
-        flag for flag, active in (
-            ("--layer-config", bool(layer_config_path)),
-            ("--quant-preset", bool(quant_preset)),
-            ("--quant-strategy", bool(quant_strategy)),
-        ) if active
-    ]
-    if len(active_config_sources) > 1:
-        parser.error(
-            f"{' and '.join(active_config_sources)} cannot be combined "
-            "(use --export-quant-preset or --export-quant-strategy to customize)."
-        )
-    if quant_preset or quant_strategy:
+    if quant_preset and getattr(args, "layer_config", None):
+        parser.error("--quant-preset and --layer-config cannot be combined (use --export-quant-preset to customize).")
+    if quant_preset:
         args.comfy_quant = True
-    has_layer_config = bool(layer_config_path or quant_preset or quant_strategy)
+    has_layer_config = bool(getattr(args, "layer_config", None) or quant_preset)
     if (oom_fallback_simple or oom_fallback_device != "cpu") and not oom_cpu_fallback:
         parser.error("--oom-fallback-simple and --oom-fallback-device require --oom-cpu-fallback.")
     if oom_cpu_fallback:
@@ -1674,8 +1627,6 @@ def run_conversion(args, parser: Optional[argparse.ArgumentParser] = None):
         mixed_suffix = "mixed" if (has_filters or has_custom) else ""
         if quant_preset:
             output_file = f"{base}_{quant_preset}.safetensors"
-        elif quant_strategy:
-            output_file = f"{base}_{quant_strategy}.safetensors"
         else:
             output_file = f"{base}_{prefix}{format_str}{mixed_suffix}{scaling_str}.safetensors"
     else:
@@ -1698,9 +1649,7 @@ def run_conversion(args, parser: Optional[argparse.ArgumentParser] = None):
     if getattr(args, "layer_config", None):
         layer_config_data = load_layer_config(args.layer_config)
     elif quant_preset:
-        layer_config_data = load_quant_preset(quant_preset)
-    elif quant_strategy:
-        layer_config_data = load_quant_strategy(args.input, quant_strategy)
+        layer_config_data = load_quant_preset(quant_preset, input_file=args.input)
 
     # Call convert_to_fp8_scaled with explicit args (no **kwargs footgun)
     # Determine primary_format for NVFP4/MXFP8 mixed mode (when they fall through here)

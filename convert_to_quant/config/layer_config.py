@@ -905,44 +905,63 @@ MODEL_QUANT_PRESETS: Dict[str, Dict[str, Any]] = {
 }
 
 
-def load_quant_preset(preset_name: str) -> Dict[str, Any]:
-    """Resolve, validate, and compile a built-in per-model quantization preset."""
-    key = preset_name.strip().lower()
-    if key not in MODEL_QUANT_PRESETS:
-        available = ", ".join(sorted(MODEL_QUANT_PRESETS))
-        raise ValueError(f"Unknown --quant-preset '{preset_name}'. Available presets: {available}")
-    return validate_and_compile_layer_config(MODEL_QUANT_PRESETS[key]["config"], source=f"quant preset '{key}'")
+def get_all_quant_preset_names() -> Tuple[str, ...]:
+    """Return sorted names of all static model presets and header-driven auto presets."""
+    return tuple(sorted(list(MODEL_QUANT_PRESETS.keys()) + list(AUTO_QUANT_PRESETS.keys())))
 
 
-def export_quant_preset(preset_name: str, output_path: str) -> str:
-    """Write a built-in quantization preset to an editable --layer-config JSON file."""
+def load_quant_preset(preset_name: str, input_file: Optional[str] = None) -> Dict[str, Any]:
+    """Resolve, validate, and compile a built-in static or header-driven auto quantization preset."""
     key = preset_name.strip().lower()
-    if key not in MODEL_QUANT_PRESETS:
-        available = ", ".join(sorted(MODEL_QUANT_PRESETS))
-        raise ValueError(f"Unknown --export-quant-preset '{preset_name}'. Available presets: {available}")
-    with open(output_path, "w", encoding="utf-8") as fh:
-        json.dump(MODEL_QUANT_PRESETS[key]["config"], fh, indent=2)
-    return output_path
+    if key in MODEL_QUANT_PRESETS:
+        return validate_and_compile_layer_config(MODEL_QUANT_PRESETS[key]["config"], source=f"quant preset '{key}'")
+    if key in AUTO_QUANT_PRESETS:
+        if not input_file:
+            raise ValueError(f"Auto preset '{key}' requires an input safetensors file to inspect header shapes.")
+        weight_shapes = read_safetensors_weight_shapes(input_file)
+        raw_cfg = build_auto_preset_config(weight_shapes, key)
+        return validate_and_compile_layer_config(raw_cfg, source=f"auto quant preset '{key}'")
+    available = ", ".join(get_all_quant_preset_names())
+    raise ValueError(f"Unknown --quant-preset '{preset_name}'. Available presets: {available}")
+
+
+def export_quant_preset(preset_name: str, output_path: str, input_file: Optional[str] = None) -> str:
+    """Write a built-in static or header-driven auto quantization preset to an editable JSON file."""
+    key = preset_name.strip().lower()
+    if key in MODEL_QUANT_PRESETS:
+        with open(output_path, "w", encoding="utf-8") as fh:
+            json.dump(MODEL_QUANT_PRESETS[key]["config"], fh, indent=2)
+        return output_path
+    if key in AUTO_QUANT_PRESETS:
+        if not input_file:
+            raise ValueError(f"Auto preset '{key}' requires an input safetensors file to inspect header shapes.")
+        weight_shapes = read_safetensors_weight_shapes(input_file)
+        raw_cfg = build_auto_preset_config(weight_shapes, key)
+        validate_and_compile_layer_config(raw_cfg, source=f"auto quant preset '{key}'")
+        with open(output_path, "w", encoding="utf-8") as fh:
+            json.dump(raw_cfg, fh, indent=2)
+        return output_path
+    available = ", ".join(get_all_quant_preset_names())
+    raise ValueError(f"Unknown --export-quant-preset '{preset_name}'. Available presets: {available}")
 
 
 def format_quant_presets_table() -> str:
-    """Format built-in per-model quantization presets grouped by family for CLI display."""
+    """Format built-in auto and per-model quantization presets grouped by family for CLI display."""
     by_family: Dict[str, List[Tuple[str, str]]] = {}
     for name, entry in sorted(MODEL_QUANT_PRESETS.items()):
         by_family.setdefault(entry["family"], []).append((name, entry["description"]))
-    lines = ["Available --quant-preset configurations (Comfy-Org verified):", "=" * 60]
+    lines = ["Available --quant-preset configurations:", "=" * 60]
+    lines.append("\n[auto] (header-driven consumer-GPU profiles — works on any ComfyUI model)")
+    for name, entry in AUTO_QUANT_PRESETS.items():
+        lines.append(f"  {name:<30} {entry['description']}")
     for family, items in sorted(by_family.items()):
         lines.append(f"\n[{family}]")
         for name, desc in items:
             lines.append(f"  {name:<30} {desc}")
-    lines.append("")
-    lines.append(
-        "For unlisted models or consumer-GPU strategies (W4A8 / WxA8 / W6A8 / adaptive INT8), run 'ctq --list-quant-strategies'."
-    )
     return "\n".join(lines)
 
 
-# --- Architecture-Agnostic Shape-Aware Quantization Strategies (ComfyUI Keys Only) ---
+# --- Architecture-Agnostic Shape-Aware Auto Quantization Presets (ComfyUI Keys Only) ---
 _STRATEGY_WXA8_TEMPLATES: Dict[str, Dict[str, Any]] = {
     "w3a8": _W3A8_DEFAULT,
     "w4a8": _W4A8_DEFAULT,
@@ -956,8 +975,8 @@ _INT8_CONVROT_BY_GS: Dict[int, Dict[str, Any]] = {
     16: _INT8_CONVROT_16,
 }
 
-QUANT_STRATEGIES: Dict[str, Dict[str, Any]] = {
-    "int8_balanced": {
+AUTO_QUANT_PRESETS: Dict[str, Dict[str, Any]] = {
+    "auto_int8": {
         "description": "Universal consumer-GPU INT8 ConvRot (adaptive 256/64/16 from K) with BF16 bottleneck skips",
         "tiers": {
             "bottleneck": "skip",
@@ -970,7 +989,7 @@ QUANT_STRATEGIES: Dict[str, Dict[str, Any]] = {
             "backbone": "int8",
         },
     },
-    "w4a8_balanced": {
+    "auto_w4a8": {
         "description":
         "Consumer-GPU W4A8 ConvRot (asym_w4a8_int8) backbone + adaptive INT8 ConvRot embeddings/multimodal towers + BF16 skips",
         "tiers": {
@@ -984,7 +1003,7 @@ QUANT_STRATEGIES: Dict[str, Dict[str, Any]] = {
             "backbone": "w4a8",
         },
     },
-    "wxa8_compact": {
+    "auto_wxa8": {
         "description":
         "Qwen3.8-style mixed WxA8: W4A8 LM attn/backbone + W3A8 LM MLPs + W5A8 lm_head + W6A8 aux heads + adaptive INT8 embeddings/towers + BF16 skips",
         "tiers": {
@@ -998,7 +1017,7 @@ QUANT_STRATEGIES: Dict[str, Dict[str, Any]] = {
             "backbone": "w4a8",
         },
     },
-    "w6a8_quality": {
+    "auto_w6a8": {
         "description":
         "High-fidelity W6A8 ConvRot (w6a8_int8) backbone + adaptive INT8 ConvRot embeddings/multimodal towers + BF16 skips",
         "tiers": {
@@ -1013,6 +1032,8 @@ QUANT_STRATEGIES: Dict[str, Dict[str, Any]] = {
         },
     },
 }
+
+ALL_QUANT_PRESET_NAMES: Tuple[str, ...] = get_all_quant_preset_names()
 
 # Strictly ComfyUI-format key classifiers (no raw HF Gemma 4 prefixes).
 _COMFYUI_BOTTLENECK_RE = re.compile(
@@ -1236,15 +1257,15 @@ def _resolve_strategy_entry(tier_kind: str, in_features: int) -> Tuple[Dict[str,
     raise ValueError(f"Unknown strategy tier '{tier_kind}'")
 
 
-def build_quant_strategy_config(weight_shapes: Dict[str, Tuple[int, ...]], strategy_name: str) -> Dict[str, Any]:
-    """Build a shape-aware layer config dict from `.weight` shapes and a named quantization strategy."""
-    key = strategy_name.strip().lower()
-    if key not in QUANT_STRATEGIES:
-        available = ", ".join(sorted(QUANT_STRATEGIES))
-        raise ValueError(f"Unknown --quant-strategy '{strategy_name}'. Available strategies: {available}")
+def build_auto_preset_config(weight_shapes: Dict[str, Tuple[int, ...]], preset_name: str) -> Dict[str, Any]:
+    """Build a shape-aware layer config dict from `.weight` shapes and an auto quantization preset."""
+    key = preset_name.strip().lower()
+    if key not in AUTO_QUANT_PRESETS:
+        available = ", ".join(sorted(AUTO_QUANT_PRESETS))
+        raise ValueError(f"Unknown auto --quant-preset '{preset_name}'. Available auto presets: {available}")
 
-    strategy = QUANT_STRATEGIES[key]
-    tiers: Dict[str, str] = strategy["tiers"]
+    preset = AUTO_QUANT_PRESETS[key]
+    tiers: Dict[str, str] = preset["tiers"]
 
     resolved_2d: List[Tuple[str, str, Dict[str, Any], bool]] = []
     non_2d_count = 0
@@ -1311,9 +1332,9 @@ def build_quant_strategy_config(weight_shapes: Dict[str, Tuple[int, ...]], strat
         default_entry = {"skip": True}
 
     config: Dict[str, Any] = {
-        "_strategy_summary": {
-            "strategy": key,
-            "description": strategy["description"],
+        "_auto_preset_summary": {
+            "preset": key,
+            "description": preset["description"],
             "total_2d_weights": len(resolved_2d),
             "non_2d_weights": non_2d_count,
             "quantized_2d_weights": quantized_count,
@@ -1339,35 +1360,3 @@ def build_quant_strategy_config(weight_shapes: Dict[str, Tuple[int, ...]], strat
             config[f"^{re.escape(base_key)}$"] = dict(entry)
 
     return config
-
-
-def load_quant_strategy(input_file: str, strategy_name: str) -> Dict[str, Any]:
-    """Build, validate, and compile a shape-aware quantization strategy for an input safetensors file."""
-    key = strategy_name.strip().lower()
-    if key not in QUANT_STRATEGIES:
-        available = ", ".join(sorted(QUANT_STRATEGIES))
-        raise ValueError(f"Unknown --quant-strategy '{strategy_name}'. Available strategies: {available}")
-    weight_shapes = read_safetensors_weight_shapes(input_file)
-    raw_config = build_quant_strategy_config(weight_shapes, key)
-    return validate_and_compile_layer_config(raw_config, source=f"quant strategy '{key}'")
-
-
-def export_quant_strategy(input_file: str, strategy_name: str, output_path: str) -> str:
-    """Build a shape-aware quantization strategy for input_file and write it to an editable JSON file."""
-    key = strategy_name.strip().lower()
-    if key not in QUANT_STRATEGIES:
-        available = ", ".join(sorted(QUANT_STRATEGIES))
-        raise ValueError(f"Unknown --export-quant-strategy '{strategy_name}'. Available strategies: {available}")
-    weight_shapes = read_safetensors_weight_shapes(input_file)
-    raw_config = build_quant_strategy_config(weight_shapes, key)
-    with open(output_path, "w", encoding="utf-8") as fh:
-        json.dump(raw_config, fh, indent=2)
-    return output_path
-
-
-def format_quant_strategies_table() -> str:
-    """Format built-in shape-aware quantization strategies for CLI display."""
-    lines = ["Available --quant-strategy profiles (ComfyUI shape-aware):", "=" * 60]
-    for name, entry in sorted(QUANT_STRATEGIES.items()):
-        lines.append(f"  {name:<20} {entry['description']}")
-    return "\n".join(lines)

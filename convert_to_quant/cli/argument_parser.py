@@ -53,14 +53,10 @@ EXPERIMENTAL_ARGS = {
 FILTER_ARGS = set(MODEL_FILTERS.keys())
 
 PRESET_ARGS = {
-    # Built-in per-model quantization presets
+    # Built-in per-model and auto consumer-GPU quantization presets
     "quant_preset",
     "list_quant_presets",
     "export_quant_preset",
-    # Header-driven consumer-GPU quantization strategies
-    "quant_strategy",
-    "list_quant_strategies",
-    "export_quant_strategy",
     # Custom per-layer JSON configuration
     "layer_config",
     "layer_config_fullmatch",
@@ -365,15 +361,16 @@ class MultiHelpArgumentParser(argparse.ArgumentParser):
         print()
 
     def _print_presets_help(self):
-        """Print help for built-in per-model quantization presets and JSON layer configs."""
-        print("Per-Model Quantization Presets & Layer Config")
+        """Print help for built-in per-model and auto consumer-GPU quantization presets and JSON layer configs."""
+        print("Quantization Presets & Layer Config")
         print("=" * 60)
         print()
-        print("Apply verified built-in per-model quantization presets or supply a custom")
-        print("JSON per-layer configuration. Presets use a dedicated path and do not")
-        print("alter legacy model exclusion filter flags (--help-filters).")
+        print("Apply verified built-in per-model presets, header-driven auto_* consumer-GPU")
+        print("presets, or supply a custom JSON per-layer configuration. All built-in presets")
+        print("(model and auto_*) use --quant-preset / --list-quant-presets on a dedicated path")
+        print("and do not alter legacy model exclusion filter flags (--help-filters).")
         print()
-        print("Built-in Model Quantization Presets:")
+        print("Built-in Quantization Presets (Per-Model & Header-Driven auto_*):")
         print("-" * 40)
 
         preset_args = ["quant_preset", "list_quant_presets", "export_quant_preset"]
@@ -384,20 +381,7 @@ class MultiHelpArgumentParser(argparse.ArgumentParser):
                     print(line)
 
         print()
-        print("Run 'ctq --list-quant-presets' to list all built-in model presets.")
-        print()
-        print("Header-Driven Consumer-GPU Quantization Strategies:")
-        print("-" * 40)
-
-        strategy_args = ["quant_strategy", "list_quant_strategies", "export_quant_strategy"]
-        for action in self._all_actions:
-            if self._get_dest_name(action) in strategy_args:
-                line = self._format_action_help(action)
-                if line:
-                    print(line)
-
-        print()
-        print("Run 'ctq --list-quant-strategies' to inspect consumer-GPU strategy profiles.")
+        print("Run 'ctq --list-quant-presets' to list all built-in model and auto_* presets.")
         print()
         print("Custom Per-Layer JSON Configuration:")
         print("-" * 40)
@@ -642,10 +626,10 @@ class MultiHelpArgumentParser(argparse.ArgumentParser):
         formatter.add_text("  --help-filters, -hf         Show model-specific exclusion filters")
         formatter.add_text("                              (t5xxl, hunyuan, wan, qwen, etc.)")
         formatter.add_text(
-            "  --help-presets, -hp         Show model presets, consumer-GPU strategies, and layer-config options"
+            "  --help-presets, -hp         Show built-in model and auto consumer-GPU presets and layer-config options"
         )
         formatter.add_text(
-            "                              (quant-preset, quant-strategy, list-quant-*, export-quant-*, layer-config, fullmatch)"
+            "                              (quant-preset, list-quant-presets, export-quant-preset, layer-config, fullmatch)"
         )
         formatter.add_text("  --help-advanced, -ha        Show advanced LR tuning, early stopping, chunking, and OOM recovery")
         formatter.add_text("                              (lr-gamma, lr-patience, early-stop-*, chunk-budget, oom-*, etc.)")
