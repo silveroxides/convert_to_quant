@@ -182,6 +182,31 @@ class TestModelQuantPresetsAndConvrotCap(unittest.TestCase):
             "int8_tensorwise",
         )
 
+        g4_w4a8 = load_quant_preset("gemma4_w4a8")
+        self.assertTrue(get_layer_settings("vision_model.patch_dense.weight", g4_w4a8)["skip"])
+        self.assertEqual(get_layer_settings("model.embed_tokens.weight", g4_w4a8)["format"], "int8_tensorwise")
+        self.assertEqual(
+            get_layer_settings("vision_model.encoder.layers.0.mlp.down_proj.linear.weight", g4_w4a8)["format"],
+            "int8_tensorwise"
+        )
+        self.assertEqual(get_layer_settings("model.layers.0.self_attn.q_proj.weight", g4_w4a8)["format"], "asym_w4a8_int8")
+
+        g4_wxa8 = load_quant_preset("gemma4_wxa8")
+        self.assertTrue(get_layer_settings("vision_model.patch_dense.weight", g4_wxa8)["skip"])
+        self.assertEqual(
+            get_layer_settings("vision_model.encoder.layers.0.mlp.down_proj.linear.weight", g4_wxa8)["format"],
+            "int8_tensorwise"
+        )
+        self.assertEqual(get_layer_settings("model.layers.0.self_attn.q_proj.weight", g4_wxa8)["format"], "asym_w4a8_int8")
+        self.assertEqual(get_layer_settings("model.layers.0.mlp.down_proj.weight", g4_wxa8)["format"], "w3a8_int8")
+
+        g4_w6a8 = load_quant_preset("gemma4_w6a8")
+        self.assertEqual(get_layer_settings("model.layers.0.self_attn.q_proj.weight", g4_w6a8)["format"], "w6a8_int8")
+        self.assertEqual(get_layer_settings("model.embed_tokens.weight", g4_w6a8)["format"], "int8_tensorwise")
+
+        from convert_to_quant.config.layer_config import format_quant_presets_table
+        self.assertIn("--list-quant-strategies", format_quant_presets_table())
+
     def test_quant_strategy_compiler_comfyui_models_and_geometry_fallbacks(self):
         gemma4_12b_shapes = {
             "vision_model.patch_dense.weight": (1152, 768),
@@ -268,6 +293,80 @@ class TestModelQuantPresetsAndConvrotCap(unittest.TestCase):
 
         self.assertTrue(get_layer_settings("model.layers.3.self_attn.q_proj.weight", mixed_cfg)["skip"])
         self.assertTrue(get_layer_settings("model.layers.4.self_attn.q_proj.weight", mixed_cfg)["skip"])
+
+    def test_structural_header_graph_unseen_models_and_dit_boundaries(self):
+        # 1. Unseen 2027 multimodal architecture (zero known regex names)
+        unseen_shapes = {
+            "video_stem.proj.weight": (2048, 768),
+            "vocab_table.weight": (65536, 2048),
+        }
+        for i in range(8):
+            unseen_shapes[f"optic_enc.stages.{i}.proj.weight"] = (1024, 1024)
+            unseen_shapes[f"core_stack.{i}.attn.weight"] = (2048, 2048)
+            unseen_shapes[f"core_stack.{i}.tiny_gate.weight"] = (32, 2048)
+
+        unseen_raw = build_quant_strategy_config(unseen_shapes, "w4a8_balanced")
+        unseen_cfg = validate_and_compile_layer_config(unseen_raw)
+        self.assertTrue(get_layer_settings("video_stem.proj.weight", unseen_cfg)["skip"])
+        vocab_cfg = get_layer_settings("vocab_table.weight", unseen_cfg)
+        self.assertEqual(vocab_cfg["format"], "int8_tensorwise")
+        self.assertEqual(vocab_cfg["convrot_group_size"], 256)
+        optic_cfg = get_layer_settings("optic_enc.stages.3.proj.weight", unseen_cfg)
+        self.assertEqual(optic_cfg["format"], "int8_tensorwise")
+        self.assertEqual(optic_cfg["convrot_group_size"], 256)
+        self.assertEqual(get_layer_settings("core_stack.3.attn.weight", unseen_cfg)["format"], "asym_w4a8_int8")
+        self.assertTrue(get_layer_settings("core_stack.3.tiny_gate.weight", unseen_cfg)["skip"])
+
+        # 2. Flux-style dual-stream DiT (both stacks >= 20% stacked param share remain primary)
+        flux_shapes = {}
+        for i in range(8):
+            flux_shapes[f"double_blocks.{i}.img_attn.weight"] = (2048, 2048)
+            flux_shapes[f"double_blocks.{i}.txt_attn.weight"] = (2048, 2048)
+            flux_shapes[f"single_blocks.{i}.linear1.weight"] = (2048, 2048)
+
+        flux_raw = build_quant_strategy_config(flux_shapes, "w4a8_balanced")
+        flux_cfg = validate_and_compile_layer_config(flux_raw)
+        self.assertEqual(
+            set(flux_raw["_strategy_summary"]["structural_graph"]["primary_stacks"]),
+            {"double_blocks", "single_blocks"},
+        )
+        self.assertEqual(get_layer_settings("double_blocks.3.img_attn.weight", flux_cfg)["format"], "asym_w4a8_int8")
+        self.assertEqual(get_layer_settings("single_blocks.3.linear1.weight", flux_cfg)["format"], "asym_w4a8_int8")
+
+        # 3. 20-block Video DiT boundary-block protection (b = max(1, min(4, 20 // 10)) = 2)
+        dit20_shapes = {f"blocks.{i}.attn.weight": (2048, 2048) for i in range(20)}
+        dit20_raw = build_quant_strategy_config(dit20_shapes, "w4a8_balanced")
+        dit20_cfg = validate_and_compile_layer_config(dit20_raw)
+        self.assertEqual(
+            dit20_raw["_strategy_summary"]["structural_graph"]["boundary_blocks_protected"],
+            {"blocks": [0, 1, 18, 19]},
+        )
+        for i in range(20):
+            blk_cfg = get_layer_settings(f"blocks.{i}.attn.weight", dit20_cfg)
+            if i in (0, 1, 18, 19):
+                self.assertEqual(blk_cfg["format"], "int8_tensorwise", f"boundary block {i}")
+                self.assertEqual(blk_cfg["convrot_group_size"], 256, f"boundary block {i}")
+            else:
+                self.assertEqual(blk_cfg["format"], "asym_w4a8_int8", f"interior block {i}")
+
+        # 4. Full-depth 16-layer ComfyUI LLM (no DiT boundary protection on LLM stacks)
+        llm16_shapes = {}
+        for i in range(16):
+            llm16_shapes[f"model.layers.{i}.self_attn.q_proj.weight"] = (4096, 3840)
+            llm16_shapes[f"model.layers.{i}.mlp.down_proj.weight"] = (3840, 15360)
+
+        llm16_raw = build_quant_strategy_config(llm16_shapes, "wxa8_compact")
+        llm16_cfg = validate_and_compile_layer_config(llm16_raw)
+        self.assertEqual(llm16_raw["_strategy_summary"]["structural_graph"]["boundary_blocks_protected"], {})
+        for i in (0, 7, 15):
+            self.assertEqual(
+                get_layer_settings(f"model.layers.{i}.self_attn.q_proj.weight", llm16_cfg)["format"],
+                "asym_w4a8_int8",
+            )
+            self.assertEqual(
+                get_layer_settings(f"model.layers.{i}.mlp.down_proj.weight", llm16_cfg)["format"],
+                "w3a8_int8",
+            )
 
     def test_find_max_compatible_group_size_with_max_cap(self):
         self.assertEqual(find_max_compatible_group_size(4096, min_group_size=16, max_group_size=256), 256)

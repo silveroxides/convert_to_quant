@@ -764,6 +764,53 @@ MODEL_QUANT_PRESETS: Dict[str, Dict[str, Any]] = {
             },
         },
     },
+    "gemma4_w4a8": {
+        "family": "gemma4",
+        "description":
+        "Gemma-4 W4A8 consumer-GPU mix: asym_w4a8_int8 LM + int8-256 embeddings/vision/audio towers + BF16 projection skips (E2B/E4B/12B)",
+        "config": {
+            "_default":
+            dict(_W4A8_DEFAULT),
+            r"(?:audio_model\.output_proj|audio_model\.subsample_conv_projection\.input_proj_linear|audio_projector\.embedding_projection|per_layer_model_projection|multi_modal_projector\.embedding_projection|vision_model\.patch_embedder\.input_proj|vision_model\.patch_dense)":
+            {
+                "skip": True
+            },
+            r"(?:embed_tokens$|embed_tokens_per_layer$|vision_model\.encoder\.layers\.|audio_model\.layers\.|per_layer_input_gate|per_layer_projection)":
+            dict(_INT8_CONVROT_256),
+        },
+    },
+    "gemma4_wxa8": {
+        "family": "gemma4",
+        "description":
+        "Gemma-4 WxA8 compact consumer-GPU mix: asym_w4a8_int8 LM attn + w3a8_int8 LM MLP + int8-256 embeddings/vision/audio towers + BF16 skips (E2B/E4B/12B)",
+        "config": {
+            "_default":
+            dict(_W4A8_DEFAULT),
+            r"(?:audio_model\.output_proj|audio_model\.subsample_conv_projection\.input_proj_linear|audio_projector\.embedding_projection|per_layer_model_projection|multi_modal_projector\.embedding_projection|vision_model\.patch_embedder\.input_proj|vision_model\.patch_dense)":
+            {
+                "skip": True
+            },
+            r"(?:^|\.)layers\.\d+\.mlp\.(?:gate_proj|up_proj|down_proj|gate_up_proj)$":
+            dict(_W3A8_DEFAULT),
+            r"(?:embed_tokens$|embed_tokens_per_layer$|vision_model\.encoder\.layers\.|audio_model\.layers\.|per_layer_input_gate|per_layer_projection)":
+            dict(_INT8_CONVROT_256),
+        },
+    },
+    "gemma4_w6a8": {
+        "family": "gemma4",
+        "description":
+        "Gemma-4 W6A8 quality consumer-GPU mix: w6a8_int8 LM + int8-256 embeddings/vision/audio towers + BF16 projection skips (E2B/E4B/12B)",
+        "config": {
+            "_default":
+            dict(_W6A8_DEFAULT),
+            r"(?:audio_model\.output_proj|audio_model\.subsample_conv_projection\.input_proj_linear|audio_projector\.embedding_projection|per_layer_model_projection|multi_modal_projector\.embedding_projection|vision_model\.patch_embedder\.input_proj|vision_model\.patch_dense)":
+            {
+                "skip": True
+            },
+            r"(?:embed_tokens$|embed_tokens_per_layer$|vision_model\.encoder\.layers\.|audio_model\.layers\.|per_layer_input_gate|per_layer_projection)":
+            dict(_INT8_CONVROT_256),
+        },
+    },
     # --- MiniMax-H3 ---
     "minimax_h3_fp8_scaled": {
         "family": "minimaxh3",
@@ -888,6 +935,10 @@ def format_quant_presets_table() -> str:
         lines.append(f"\n[{family}]")
         for name, desc in items:
             lines.append(f"  {name:<30} {desc}")
+    lines.append("")
+    lines.append(
+        "For unlisted models or consumer-GPU strategies (W4A8 / WxA8 / W6A8 / adaptive INT8), run 'ctq --list-quant-strategies'."
+    )
     return "\n".join(lines)
 
 
@@ -912,6 +963,7 @@ QUANT_STRATEGIES: Dict[str, Dict[str, Any]] = {
             "bottleneck": "skip",
             "embedding": "int8",
             "multimodal_encoder": "int8",
+            "boundary_block": "int8",
             "lm_head": "int8",
             "aux_head": "int8",
             "lm_mlp": "int8",
@@ -925,6 +977,7 @@ QUANT_STRATEGIES: Dict[str, Dict[str, Any]] = {
             "bottleneck": "skip",
             "embedding": "int8",
             "multimodal_encoder": "int8",
+            "boundary_block": "int8",
             "lm_head": "int8",
             "aux_head": "int8",
             "lm_mlp": "w4a8",
@@ -938,6 +991,7 @@ QUANT_STRATEGIES: Dict[str, Dict[str, Any]] = {
             "bottleneck": "skip",
             "embedding": "int8",
             "multimodal_encoder": "int8",
+            "boundary_block": "int8",
             "lm_head": "w5a8",
             "aux_head": "w6a8",
             "lm_mlp": "w3a8",
@@ -951,6 +1005,7 @@ QUANT_STRATEGIES: Dict[str, Dict[str, Any]] = {
             "bottleneck": "skip",
             "embedding": "int8",
             "multimodal_encoder": "int8",
+            "boundary_block": "int8",
             "lm_head": "int8",
             "aux_head": "w6a8",
             "lm_mlp": "w6a8",
@@ -987,6 +1042,7 @@ _COMFYUI_MULTIMODAL_ENCODER_RE = re.compile(
 _COMFYUI_LM_HEAD_RE = re.compile(r"^lm_head$")
 _COMFYUI_AUX_HEAD_RE = re.compile(r"(?:^|\.)mtp\.layers\.")
 _COMFYUI_LM_MLP_RE = re.compile(r"(?:^|\.)layers\.\d+\.mlp\.(?:gate_proj|up_proj|down_proj|gate_up_proj)$")
+_BLOCK_STACK_RE = re.compile(r"^(?P<stack>.+?)\.(?P<idx>\d+)\.(?P<subkey>.+)$")
 
 
 def largest_convrot_group_size(in_features: int, max_group_size: int = 256) -> Optional[int]:
@@ -1031,6 +1087,134 @@ def classify_comfyui_layer_role(base_key: str, shape: Tuple[int, ...]) -> str:
     return "backbone"
 
 
+def discover_block_stacks(shapes_2d: Dict[str, Tuple[int, ...]]) -> Dict[str, Any]:
+    """Infer repeated transformer block stacks and DiT boundary blocks from 2D ComfyUI weight shapes."""
+    total_params = 0
+    stack_indices: Dict[str, Any] = {}
+    stack_params: Dict[str, int] = {}
+    stack_has_lm_mlp: Dict[str, bool] = {}
+    raw_locations: Dict[str, Tuple[str, int]] = {}
+
+    for tensor_key, shape in shapes_2d.items():
+        if len(shape) != 2:
+            continue
+        base_key = tensor_key[:-7] if tensor_key.endswith(".weight") else tensor_key
+        params = int(shape[0]) * int(shape[1])
+        total_params += params
+        match = _BLOCK_STACK_RE.match(base_key)
+        if match is None:
+            continue
+        stack_prefix = match.group("stack")
+        block_idx = int(match.group("idx"))
+        if stack_prefix not in stack_indices:
+            stack_indices[stack_prefix] = set()
+            stack_params[stack_prefix] = 0
+            stack_has_lm_mlp[stack_prefix] = False
+        stack_indices[stack_prefix].add(block_idx)
+        stack_params[stack_prefix] += params
+        if _COMFYUI_LM_MLP_RE.search(base_key):
+            stack_has_lm_mlp[stack_prefix] = True
+        raw_locations[base_key] = (stack_prefix, block_idx)
+
+    repeated_stacks = sorted(prefix for prefix, idxs in stack_indices.items() if len(idxs) >= 4)
+    if not repeated_stacks:
+        return {
+            "enabled": False,
+            "total_params": total_params,
+            "primary_stacks": [],
+            "secondary_stacks": [],
+            "boundary_blocks_protected": {},
+            "key_locations": {},
+        }
+
+    repeated_set = set(repeated_stacks)
+    total_stack_params = sum(stack_params[prefix] for prefix in repeated_stacks)
+    max_stack = max(repeated_stacks, key=lambda prefix: (stack_params[prefix], prefix))
+    primary_stacks = sorted(
+        prefix for prefix in repeated_stacks
+        if prefix == max_stack or (total_stack_params > 0 and (stack_params[prefix] / total_stack_params) >= 0.20)
+    )
+    primary_set = set(primary_stacks)
+    secondary_stacks = sorted(prefix for prefix in repeated_stacks if prefix not in primary_set)
+
+    boundary_blocks_protected: Dict[str, List[int]] = {}
+    for prefix in primary_stacks:
+        sorted_idxs = sorted(stack_indices[prefix])
+        num_blocks = len(sorted_idxs)
+        if num_blocks >= 16 and not stack_has_lm_mlp.get(prefix, False):
+            boundary_width = max(1, min(4, num_blocks // 10))
+            protected = sorted(set(sorted_idxs[:boundary_width]) | set(sorted_idxs[-boundary_width:]))
+            boundary_blocks_protected[prefix] = protected
+
+    key_locations = {base_key: loc for base_key, loc in raw_locations.items() if loc[0] in repeated_set}
+
+    return {
+        "enabled": True,
+        "total_params": total_params,
+        "primary_stacks": primary_stacks,
+        "secondary_stacks": secondary_stacks,
+        "boundary_blocks_protected": boundary_blocks_protected,
+        "key_locations": key_locations,
+    }
+
+
+def _classify_structural_layer_role(
+    base_key: str,
+    shape: Tuple[int, int],
+    total_params: int,
+    primary_set: Any,
+    secondary_set: Any,
+    boundary_sets: Dict[str, Any],
+    key_locations: Dict[str, Tuple[str, int]],
+) -> str:
+    """Classify a 2D ComfyUI weight using the inferred structural block graph.
+
+    Tensors outside >=4-block repeated stacks (singletons and shallow <4-block
+    refiners/encoders) preserve known ComfyUI bottleneck, head, embedding, and
+    multimodal-encoder role precedence before defaulting to ``bottleneck``.
+    """
+    rows, cols = int(shape[0]), int(shape[1])
+    min_dim = min(rows, cols)
+    if min_dim < 16:
+        return "bottleneck"
+
+    location = key_locations.get(base_key)
+    if location is None:
+        if _COMFYUI_BOTTLENECK_RE.search(base_key):
+            return "bottleneck"
+        if _COMFYUI_LM_HEAD_RE.search(base_key):
+            return "lm_head"
+        if _COMFYUI_AUX_HEAD_RE.search(base_key):
+            return "aux_head"
+        if rows >= 32000 or _COMFYUI_EMBEDDING_RE.search(base_key):
+            return "embedding"
+        if _COMFYUI_MULTIMODAL_ENCODER_RE.search(base_key):
+            return "multimodal_encoder"
+        return "bottleneck"
+
+    stack_prefix, block_idx = location
+    is_micro_proj = min_dim <= 64 and total_params > 0 and ((rows * cols) / total_params) < 0.001
+    if stack_prefix in secondary_set:
+        if is_micro_proj or _COMFYUI_BOTTLENECK_RE.search(base_key):
+            return "bottleneck"
+        if _COMFYUI_AUX_HEAD_RE.search(base_key):
+            return "aux_head"
+        return "multimodal_encoder"
+
+    if stack_prefix in primary_set:
+        if is_micro_proj or _COMFYUI_BOTTLENECK_RE.search(base_key):
+            return "bottleneck"
+        if _COMFYUI_MULTIMODAL_ENCODER_RE.search(base_key):
+            return "multimodal_encoder"
+        if _COMFYUI_LM_MLP_RE.search(base_key):
+            return "lm_mlp"
+        if block_idx in boundary_sets.get(stack_prefix, ()):
+            return "boundary_block"
+        return "backbone"
+
+    return "bottleneck"
+
+
 def _resolve_strategy_entry(tier_kind: str, in_features: int) -> Tuple[Dict[str, Any], bool]:
     """Resolve a tier kind for in_features, stepping down WxA8 -> adaptive INT8 (256/64/16) -> skip."""
     if tier_kind == "skip":
@@ -1071,13 +1255,36 @@ def build_quant_strategy_config(weight_shapes: Dict[str, Tuple[int, ...]], strat
     skipped_count = 0
     downgraded_count = 0
 
+    shapes_2d: Dict[str, Tuple[int, int]] = {}
     for tensor_key, shape in sorted(weight_shapes.items()):
         if len(shape) != 2:
             non_2d_count += 1
             continue
         base_key = tensor_key[:-7] if tensor_key.endswith(".weight") else tensor_key
-        in_features = int(shape[1])
-        role = classify_comfyui_layer_role(base_key, shape)
+        shapes_2d[base_key] = (int(shape[0]), int(shape[1]))
+
+    graph = discover_block_stacks(shapes_2d)
+    structural_enabled = bool(graph["enabled"])
+    primary_set = set(graph["primary_stacks"])
+    secondary_set = set(graph["secondary_stacks"])
+    boundary_sets = {prefix: set(idxs) for prefix, idxs in graph["boundary_blocks_protected"].items()}
+    key_locations = graph["key_locations"]
+    total_params = int(graph["total_params"])
+
+    for base_key, shape in shapes_2d.items():
+        in_features = shape[1]
+        if structural_enabled:
+            role = _classify_structural_layer_role(
+                base_key,
+                shape,
+                total_params,
+                primary_set,
+                secondary_set,
+                boundary_sets,
+                key_locations,
+            )
+        else:
+            role = classify_comfyui_layer_role(base_key, shape)
         entry, downgraded = _resolve_strategy_entry(tiers[role], in_features)
         resolved_2d.append((base_key, role, entry, downgraded))
 
@@ -1114,6 +1321,15 @@ def build_quant_strategy_config(weight_shapes: Dict[str, Tuple[int, ...]], strat
             "downgraded_2d_weights": downgraded_count,
             "role_counts": dict(sorted(role_counts.items())),
             "format_counts": dict(sorted(format_counts.items())),
+            "structural_graph": {
+                "enabled": structural_enabled,
+                "primary_stacks": list(graph["primary_stacks"]),
+                "secondary_stacks": list(graph["secondary_stacks"]),
+                "boundary_blocks_protected": {
+                    prefix: list(idxs)
+                    for prefix, idxs in graph["boundary_blocks_protected"].items()
+                },
+            },
         },
         "_default": default_entry,
     }
