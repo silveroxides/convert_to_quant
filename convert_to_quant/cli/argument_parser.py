@@ -39,8 +39,6 @@ EXPERIMENTAL_ARGS = {
     "convrot",
     "convrot_group_size",
     "dynamic_convrot",
-    "layer_config",
-    "layer_config_fullmatch",
     "exclude_layers",
     "output_dtype",
     "preserve_layers",
@@ -53,6 +51,16 @@ EXPERIMENTAL_ARGS = {
 
 # Generated from MODEL_FILTERS registry
 FILTER_ARGS = set(MODEL_FILTERS.keys())
+
+PRESET_ARGS = {
+    # Built-in per-model quantization presets
+    "quant_preset",
+    "list_quant_presets",
+    "export_quant_preset",
+    # Custom per-layer JSON configuration
+    "layer_config",
+    "layer_config_fullmatch",
+}
 
 ADVANCED_ARGS = {
     # LR Schedule parameters
@@ -82,10 +90,6 @@ ADVANCED_ARGS = {
     "oom_fallback_device",
     "oom_fallback_simple",
     "oom_max_attempts",
-    # Per-model quantization presets
-    "quant_preset",
-    "list_quant_presets",
-    "export_quant_preset",
 }
 
 LEARNED_ROUNDING_ARGS = {
@@ -140,11 +144,12 @@ class MultiHelpArgumentParser(argparse.ArgumentParser):
     """ArgumentParser with multiple help sections for experimental and filter args."""
 
     def __init__(
-        self, *args, experimental_args=None, filter_args=None, advanced_args=None, learned_rounding_args=None, modes_args=None,
-        lora_args=None, **kwargs
+        self, *args, experimental_args=None, filter_args=None, preset_args=None, advanced_args=None, learned_rounding_args=None,
+        modes_args=None, lora_args=None, **kwargs
     ):
         self._experimental_args = experimental_args or set()
         self._filter_args = filter_args or set()
+        self._preset_args = preset_args or set()
         self._advanced_args = advanced_args or set()
         self._learned_rounding_args = learned_rounding_args or set()
         self._modes_args = modes_args or set()
@@ -171,6 +176,9 @@ class MultiHelpArgumentParser(argparse.ArgumentParser):
             sys.exit(0)
         elif "--help-filters" in args or "-hf" in args:
             self._print_filters_help()
+            sys.exit(0)
+        elif "--help-presets" in args or "-hp" in args:
+            self._print_presets_help()
             sys.exit(0)
         elif "--help-advanced" in args or "-ha" in args:
             self._print_advanced_help()
@@ -348,13 +356,53 @@ class MultiHelpArgumentParser(argparse.ArgumentParser):
                         print(line)
             print()
 
-    def _print_advanced_help(self):
-        """Print help for advanced LR tuning and early stopping options."""
-        print("Advanced LR Tuning & Early Stopping Options")
+        print("For built-in per-model quantization presets and custom JSON layer configs,")
+        print("see --help-presets (-hp) or run --list-quant-presets.")
+        print()
+
+    def _print_presets_help(self):
+        """Print help for built-in per-model quantization presets and JSON layer configs."""
+        print("Per-Model Quantization Presets & Layer Config")
         print("=" * 60)
         print()
-        print("These options provide fine-grained control over the optimizer")
-        print("learning rate schedules and early stopping behavior.")
+        print("Apply verified built-in per-model quantization presets or supply a custom")
+        print("JSON per-layer configuration. Presets use a dedicated path and do not")
+        print("alter legacy model exclusion filter flags (--help-filters).")
+        print()
+        print("Built-in Model Quantization Presets:")
+        print("-" * 40)
+
+        preset_args = ["quant_preset", "list_quant_presets", "export_quant_preset"]
+        for action in self._all_actions:
+            if self._get_dest_name(action) in preset_args:
+                line = self._format_action_help(action)
+                if line:
+                    print(line)
+
+        print()
+        print("Run 'ctq --list-quant-presets' to list all built-in model presets.")
+        print()
+        print("Custom Per-Layer JSON Configuration:")
+        print("-" * 40)
+
+        layer_config_args = ["layer_config", "layer_config_fullmatch"]
+        for action in self._all_actions:
+            if self._get_dest_name(action) in layer_config_args:
+                line = self._format_action_help(action)
+                if line:
+                    print(line)
+
+        print()
+        print("Run 'ctq -i <model> --dry-run create-template' to generate a starter JSON config.")
+        print()
+
+    def _print_advanced_help(self):
+        """Print help for advanced LR tuning, early stopping, chunking, and OOM options."""
+        print("Advanced LR Tuning, Early Stopping, Chunking & OOM Options")
+        print("=" * 60)
+        print()
+        print("These options control optimizer learning rate schedules, early stopping,")
+        print("scale optimization, row-chunked streaming, and OOM recovery.")
         print()
         print("LR Schedule (Exponential):")
         print("-" * 40)
@@ -445,16 +493,7 @@ class MultiHelpArgumentParser(argparse.ArgumentParser):
                     print(line)
 
         print()
-        print("Per-Model Quantization Presets:")
-        print("-" * 40)
-
-        preset_args = ["quant_preset", "list_quant_presets", "export_quant_preset"]
-        for action in self._all_actions:
-            if self._get_dest_name(action) in preset_args:
-                line = self._format_action_help(action)
-                if line:
-                    print(line)
-
+        print("For built-in model quantization presets and --layer-config, see --help-presets (-hp).")
         print()
 
     def _print_modes_help(self):
@@ -560,7 +599,7 @@ class MultiHelpArgumentParser(argparse.ArgumentParser):
         standard_actions = []
         for action in self._actions:
             dest = self._get_dest_name(action)
-            if dest not in self._experimental_args and dest not in self._filter_args and dest not in self._advanced_args and dest not in self._modes_args and dest not in self._learned_rounding_args and dest not in self._lora_args:
+            if dest not in self._experimental_args and dest not in self._filter_args and dest not in self._preset_args and dest not in self._advanced_args and dest not in self._modes_args and dest not in self._learned_rounding_args and dest not in self._lora_args:
                 standard_actions.append(action)
 
         # Add usage with only standard actions
@@ -585,8 +624,12 @@ class MultiHelpArgumentParser(argparse.ArgumentParser):
         )
         formatter.add_text("  --help-filters, -hf         Show model-specific exclusion filters")
         formatter.add_text("                              (t5xxl, hunyuan, wan, qwen, etc.)")
-        formatter.add_text("  --help-advanced, -ha        Show advanced LR tuning and early stopping")
-        formatter.add_text("                              (lr-gamma, lr-patience, early-stop-*, etc.)")
+        formatter.add_text("  --help-presets, -hp         Show built-in model quantization presets and layer-config options")
+        formatter.add_text(
+            "                              (quant-preset, list-quant-presets, export-quant-preset, layer-config, fullmatch)"
+        )
+        formatter.add_text("  --help-advanced, -ha        Show advanced LR tuning, early stopping, chunking, and OOM recovery")
+        formatter.add_text("                              (lr-gamma, lr-patience, early-stop-*, chunk-budget, oom-*, etc.)")
         formatter.add_text("  --help-modes, -hm           Show conversion and utility modes")
         formatter.add_text("                              (convert-fp8-scaled, actcal, edit-quant, etc.)")
         formatter.add_text("  --help-lora, -hlr           Show Error Correction LoRA extraction options")

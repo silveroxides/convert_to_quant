@@ -5,7 +5,7 @@ import sys
 
 import pytest
 
-from convert_to_quant.cli.argument_parser import ADVANCED_ARGS
+from convert_to_quant.cli.argument_parser import ADVANCED_ARGS, EXPERIMENTAL_ARGS, PRESET_ARGS
 from convert_to_quant.cli.main import get_parser, run_conversion
 
 
@@ -247,9 +247,36 @@ def test_quant_preset_cli_flags_and_actions(capsys):
 
     from convert_to_quant.config.layer_config import load_layer_config
 
-    assert {"quant_preset", "list_quant_presets", "export_quant_preset"}.issubset(ADVANCED_ARGS)
+    preset_dests = {
+        "quant_preset",
+        "list_quant_presets",
+        "export_quant_preset",
+        "layer_config",
+        "layer_config_fullmatch",
+    }
+    assert preset_dests.issubset(PRESET_ARGS)
+    assert preset_dests.isdisjoint(ADVANCED_ARGS)
+    assert preset_dests.isdisjoint(EXPERIMENTAL_ARGS)
 
     parser = get_parser()
+    standard_help = parser.format_help()
+    assert "--help-presets" in standard_help
+    assert "-hp" in standard_help
+    for flag in ("--quant-preset", "--list-quant-presets", "--export-quant-preset", "--layer-config", "--fullmatch"):
+        assert flag not in standard_help
+
+    for help_flag in ("--help-presets", "-hp"):
+        with pytest.raises(SystemExit) as exc_info:
+            parser.parse_args([help_flag])
+        assert exc_info.value.code == 0
+        preset_help = capsys.readouterr().out
+        for flag in ("--quant-preset", "--list-quant-presets", "--export-quant-preset", "--layer-config", "--fullmatch"):
+            assert flag in preset_help
+
+    with pytest.raises(SystemExit) as exc_info:
+        parser.parse_args(["--help-filters"])
+    assert exc_info.value.code == 0
+    assert "--help-presets" in capsys.readouterr().out
     with pytest.raises(SystemExit) as exc_info:
         parser.parse_args(["--list-quant-presets"])
     assert exc_info.value.code == 0

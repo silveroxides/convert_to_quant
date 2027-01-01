@@ -110,7 +110,7 @@ ctq -i model.safetensors --nvfp4 --custom-layers "adaln_modulation|final_layer" 
 ctq -i model.safetensors --dry-run create-template
 ```
 
-**CLI Help Views:** `ctq --help` (core), `ctq -hf` (model filters), `ctq -ha` (presets, layer-config, chunking/OOM), `ctq -he` (formats/ConvRot), `ctq -hl` (learned rounding), `ctq -hm` (utility modes), `ctq -hlr` (LoRA extraction).
+**CLI Help Views:** `ctq --help` (core), `ctq -hf` (model filters), `ctq -hp` (model presets, layer-config), `ctq -ha` (LR tuning, chunking/OOM), `ctq -he` (formats/ConvRot), `ctq -hl` (learned rounding), `ctq -hm` (utility modes), `ctq -hlr` (LoRA extraction).
 
 ---
 

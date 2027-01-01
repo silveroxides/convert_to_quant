@@ -25,7 +25,7 @@ from ..formats.mxfp8_conversion import convert_to_mxfp8
 from ..formats.nvfp4_conversion import convert_to_nvfp4
 from ..pinned_transfer import set_verbose as set_pinned_verbose
 from ..utils.comfy_quant import edit_comfy_quant
-from .argument_parser import ADVANCED_ARGS, EXPERIMENTAL_ARGS, FILTER_ARGS, LEARNED_ROUNDING_ARGS, LORA_ARGS, MODES_ARGS, MultiHelpArgumentParser
+from .argument_parser import ADVANCED_ARGS, EXPERIMENTAL_ARGS, FILTER_ARGS, LEARNED_ROUNDING_ARGS, LORA_ARGS, MODES_ARGS, PRESET_ARGS, MultiHelpArgumentParser
 
 
 def load_input_scales(path: str) -> dict:
@@ -115,10 +115,12 @@ def get_parser() -> MultiHelpArgumentParser:
         "Default behavior: FP8 quantization with per-tensor scaling.\n"
         "For INT8, INT4, W6A8, W5A8, W4A8, W3A8, and other experimental options, see --help-experimental.\n"
         "For model-specific layer exclusions, see --help-filters.\n"
-        "For advanced LR tuning and early stopping, see --help-advanced.\n"
+        "For built-in per-model quantization presets and JSON layer configs, see --help-presets.\n"
+        "For advanced LR tuning, early stopping, chunking, and OOM recovery, see --help-advanced.\n"
         "For conversion and utility modes, see --help-modes.",
         experimental_args=EXPERIMENTAL_ARGS,
         filter_args=FILTER_ARGS,
+        preset_args=PRESET_ARGS,
         advanced_args=ADVANCED_ARGS,
         learned_rounding_args=LEARNED_ROUNDING_ARGS,
         modes_args=MODES_ARGS,
